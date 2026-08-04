@@ -2873,6 +2873,12 @@
     await drainActiveMermaidRenderCalls();
     assertFullRenderIdentity(identity);
   }
+  function classifyMermaidSweepSurfaces(nodes) {
+    return partitionMermaidNodesBySurface(nodes, {
+      liveRoot: resolveLiveDocumentRoot(document),
+      followerRoot: minimapContent
+    });
+  }
   async function recoverMermaidBarrierFailure(identity) {
     await mermaidLazyRenderQueue.catch(() => void 0);
     await drainActiveMermaidRenderCalls();
@@ -2885,7 +2891,24 @@
     const pendingNodes = Array.from(
       document.querySelectorAll("pre.mm-mermaid:not(.is-rendered)")
     );
+    const surfaces = classifyMermaidSweepSurfaces(pendingNodes);
+    postPerfMark("mm-mermaid-recovery-sweep", {
+      swept: pendingNodes.length,
+      deciding: surfaces.deciding.length,
+      follower: surfaces.follower,
+      unscoped: surfaces.unscoped
+    });
     installLazyMermaidObserver(pendingNodes, mermaidRenderGeneration, mermaid, identity);
+  }
+  function postMermaidBarrierSweepMark(surfaces, swept, errors, followerErrors) {
+    postPerfMark("mm-mermaid-barrier-sweep", {
+      swept,
+      deciding: surfaces.deciding.length,
+      follower: surfaces.follower,
+      unscoped: surfaces.unscoped,
+      errors,
+      followerErrors
+    });
   }
   async function driveFullRenderBarrier(identity) {
     if (!document.querySelector("main.mm-document")) {
@@ -2915,20 +2938,38 @@
     const pendingMermaidNodes = Array.from(
       document.querySelectorAll("pre.mm-mermaid:not(.is-rendered)")
     );
+    const barrierSurfaces = classifyMermaidSweepSurfaces(pendingMermaidNodes);
+    const decidingPendingNodes = new Set(barrierSurfaces.deciding);
     const mermaid = hostWindow.mermaid;
     if (!mermaid) {
       const mermaidErrorCount2 = pendingMermaidNodes.length;
+      postMermaidBarrierSweepMark(
+        barrierSurfaces,
+        pendingMermaidNodes.length,
+        mermaidErrorCount2,
+        barrierSurfaces.follower
+      );
       mermaidLifecycleState = { owner: "terminal", identity, mermaidErrorCount: mermaidErrorCount2 };
       return mermaidErrorCount2;
     }
     let mermaidErrorCount = 0;
+    let followerErrorCount = 0;
     for (const node of pendingMermaidNodes) {
       await trackMermaidRenderCall(node, mermaidGeneration, mermaid);
       assertFullRenderIdentity(identity);
       if (!node.classList.contains("is-rendered")) {
         mermaidErrorCount++;
+        if (!decidingPendingNodes.has(node)) {
+          followerErrorCount++;
+        }
       }
     }
+    postMermaidBarrierSweepMark(
+      barrierSurfaces,
+      pendingMermaidNodes.length,
+      mermaidErrorCount,
+      followerErrorCount
+    );
     await drainActiveMermaidRenderCalls();
     await waitForDocumentWarmup();
     assertFullRenderIdentity(identity);

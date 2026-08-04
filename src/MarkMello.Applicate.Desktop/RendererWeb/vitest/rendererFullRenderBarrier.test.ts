@@ -846,3 +846,228 @@ describe("prepare-for-export full-render barrier", () => {
     }
   });
 });
+
+// The export barrier is the ONE mermaid path that does not route through the
+// one-decision-per-diagram partition (decisions/2026-08-03-one-render-decision-per-
+// diagram-propagated-not-scoped.md). It renders the whole unpartitioned
+// `pre.mm-mermaid:not(.is-rendered)` sweep, so a diagram still unrendered when the
+// export begins is decided TWICE — once as its live element, once as the minimap
+// clone's follower — and renderMermaidNode has no idempotency guard to stop the
+// second one. That is an ACCEPTED exception, not a regression: baseline had the
+// identical shape, and a follower resolves no mirrors, so nothing is mis-rendered.
+//
+// It is deliberately NOT corrected here. Filtering followers out of this loop would
+// change what the highest-stakes path renders, and would make the follower's rendered
+// state depend on the push/pull mirror invariant holding at export time — an argument,
+// where today there is a direct render.
+//
+// What these tests pin is that the doubling is DISCLOSED. A lane counting
+// mermaid.render across an export sees 2N; without a published follower count it
+// cannot tell this accepted duplicate from a new defect, and the same doubling
+// silently reaches the error tally. Like liveBlockSelectorInvariant.test.ts these are
+// inventory guards: they fail on ANY change to the barrier's surface behaviour,
+// including a legitimate one (routing this loop through the partition). That is the
+// intent — the fix is to come here and re-record the decision, which is the review
+// moment the convention otherwise lacks.
+describe("export barrier surface disclosure", () => {
+  type PerfMark = { name: string; detail: Record<string, unknown> };
+
+  function readPerfMarks(messages: readonly unknown[]): PerfMark[] {
+    const marks: PerfMark[] = [];
+    for (const message of messages) {
+      const posted = message as { type?: string; name?: string; detail?: string };
+      if (posted?.type !== "perf-mark" || posted.name === undefined) continue;
+      marks.push({
+        name: posted.name,
+        detail: posted.detail === undefined ? {} : JSON.parse(posted.detail) as Record<string, unknown>,
+      });
+    }
+    return marks;
+  }
+
+  // Mounts a minimap clone holding a raw copy of each named live diagram — the state a
+  // real clone is in while its live twin is still unrendered, since the push mirrors
+  // only settled slots. Copies are taken from the live nodes so the `data-mm-block-index`
+  // pairing key is identical on both surfaces, which is what makes the live twin's
+  // result actually reach the follower.
+  function mountMinimapFollowers(
+    rendererModule: object,
+    blockIndexes: readonly string[]
+  ): HTMLElement[] {
+    const minimap = document.createElement("aside");
+    minimap.className = "mm-minimap";
+    const followerRoot = document.createElement("div");
+    followerRoot.className = "mm-minimap-content";
+    minimap.appendChild(followerRoot);
+    document.body.appendChild(minimap);
+
+    const followers = blockIndexes.map((blockIndex) => {
+      const live = document.querySelector<HTMLElement>(
+        `body > main.mm-document pre.mm-mermaid[data-mm-block-index="${blockIndex}"]`
+      );
+      if (!live) throw new Error(`live twin ${blockIndex} missing from the fixture`);
+      const follower = live.cloneNode(true) as HTMLElement;
+      followerRoot.appendChild(follower);
+      return follower;
+    });
+
+    (rendererModule as {
+      __testSetMinimapCloneBlockElementsForTesting: (
+        clone: HTMLElement,
+        elements: readonly HTMLElement[]
+      ) => void;
+    }).__testSetMinimapCloneBlockElementsForTesting(followerRoot, []);
+
+    return followers;
+  }
+
+  it("publishes the follower count a render counter must subtract, and the follower share of the error tally", async () => {
+    const mermaidRender = vi.fn(async (_id: string, source: string) => {
+      if (source === "bad") throw new Error("bad diagram");
+      return { svg: `<svg>${source}</svg>` };
+    });
+    (window as unknown as { mermaid: MermaidApiForTesting }).mermaid = {
+      initialize: vi.fn(),
+      render: mermaidRender,
+    };
+
+    const { drainAnimationFrames, messages, rendererModule, send } = await loadRenderer();
+    send({
+      type: "load-document",
+      html: [
+        '<pre class="mm-mermaid" data-mm-block-index="0"><code data-mm-mermaid>good</code></pre>',
+        '<pre class="mm-mermaid" data-mm-block-index="1"><code data-mm-mermaid>bad</code></pre>',
+      ].join(""),
+      renderId: 91,
+      hasMermaid: false,
+      hasHljs: false,
+    });
+    await drainAnimationFrames();
+
+    const followers = mountMinimapFollowers(rendererModule, ["0", "1"]);
+    send({ type: "prepare-for-export", requestId: "export-91" });
+    await drainAnimationFrames();
+
+    // The accepted exception itself, made visible: four decisions for two diagrams.
+    // The live twin renders and pushes its settled slot into the follower; the follower
+    // is then rendered AGAIN on its own account, because the sweep collected it before
+    // the push happened and nothing re-checks `is-rendered` between the two.
+    expect(mermaidRender.mock.calls.map(call => call[1])).toEqual(["good", "bad", "good", "bad"]);
+
+    const sweep = readPerfMarks(messages).find(mark => mark.name === "mm-mermaid-barrier-sweep");
+    expect(sweep).toBeDefined();
+    // `follower` is the whole point: swept - follower == decisions. A lane that measures
+    // four renders and reads follower=2 knows it found this, not a new defect.
+    //
+    // `followerErrors` settles the record's ASSUMPTION (UNVERIFIED) on error accounting,
+    // and settles it the other way round: the exposure is not a rare follower-ONLY
+    // failure, it is a deterministic DOUBLE count of EVERY failure. One diagram is
+    // broken here and the tally says two.
+    expect(sweep!.detail).toEqual({
+      swept: 4,
+      deciding: 2,
+      follower: 2,
+      unscoped: 0,
+      errors: 2,
+      followerErrors: 1,
+    });
+
+    // The host-facing mermaidErrorCount is deliberately NOT asserted. It is over by
+    // exactly `followerErrors`; correcting it is a host-contract change outside this
+    // lane, and pinning today's 2 as expected would make that correction fail a test.
+
+    // Only-forward check: what each surface SHOWS is unchanged by the disclosure. The
+    // good diagram is rendered on both surfaces, the broken one on neither.
+    expect(followers[0]!.classList.contains("is-rendered")).toBe(true);
+    expect(followers[1]!.classList.contains("is-rendered")).toBe(false);
+  });
+
+  it("reports no follower share when no clone is mounted, so the mark never invents a subtraction", async () => {
+    const mermaidRender = vi.fn(async (_id: string, source: string) => {
+      if (source === "bad") throw new Error("bad diagram");
+      return { svg: `<svg>${source}</svg>` };
+    });
+    (window as unknown as { mermaid: MermaidApiForTesting }).mermaid = {
+      initialize: vi.fn(),
+      render: mermaidRender,
+    };
+
+    const { drainAnimationFrames, messages, send } = await loadRenderer();
+    send({
+      type: "load-document",
+      html: [
+        '<pre class="mm-mermaid" data-mm-block-index="0"><code data-mm-mermaid>good</code></pre>',
+        '<pre class="mm-mermaid" data-mm-block-index="1"><code data-mm-mermaid>bad</code></pre>',
+      ].join(""),
+      renderId: 92,
+      hasMermaid: false,
+      hasHljs: false,
+    });
+    await drainAnimationFrames();
+
+    send({ type: "prepare-for-export", requestId: "export-92" });
+    await drainAnimationFrames();
+
+    expect(mermaidRender.mock.calls.map(call => call[1])).toEqual(["good", "bad"]);
+    const sweep = readPerfMarks(messages).find(mark => mark.name === "mm-mermaid-barrier-sweep");
+    expect(sweep).toBeDefined();
+    // No minimap, so nothing to subtract and nothing doubled: swept == deciding, and
+    // the error tally is the document's own. This is the arm that would go wrong if the
+    // follower count were derived from anything other than the real clone root.
+    expect(sweep!.detail).toEqual({
+      swept: 2,
+      deciding: 2,
+      follower: 0,
+      unscoped: 0,
+      errors: 1,
+      followerErrors: 0,
+    });
+  });
+
+  // The class has exactly two members. recoverMermaidBarrierFailure is the other: it
+  // hands an unpartitioned sweep straight to installLazyMermaidObserver, so a clone node
+  // becomes an IntersectionObserver target and later renders on its own account. Half a
+  // disclosed class is worse than none — a lane that learns to trust `follower` on the
+  // success path and finds nothing here would read the recovery path's doubling as new.
+  it("publishes the follower share of the failure-recovery sweep, so the second bypass is not the silent one", async () => {
+    const mermaidRender = vi.fn(async (_id: string, source: string) => ({ svg: `<svg>${source}</svg>` }));
+    (window as unknown as { mermaid: MermaidApiForTesting }).mermaid = {
+      initialize: vi.fn(),
+      render: mermaidRender,
+    };
+
+    const { drainAnimationFrames, messages, observers, rendererModule, send } = await loadRenderer();
+    send({
+      type: "load-document",
+      html: [
+        '<pre class="mm-mermaid" data-mm-block-index="0"><code data-mm-mermaid>one</code></pre>',
+        '<pre class="mm-mermaid" data-mm-block-index="1"><code data-mm-mermaid>two</code></pre>',
+      ].join(""),
+      renderId: 93,
+      hasMermaid: false,
+      hasHljs: false,
+    });
+    await drainAnimationFrames();
+
+    const followers = mountMinimapFollowers(rendererModule, ["0", "1"]);
+    const internals = requireRendererInternals(rendererModule);
+    internals.setFullRenderBarrierFailureForTesting(new Error("injected barrier failure"));
+    send({ type: "prepare-for-export", requestId: "export-93" });
+    await drainAnimationFrames();
+
+    expect(messages.some(message => message.type === "full-render-failed")).toBe(true);
+    // The bypass itself: a follower really does become an observer target here.
+    expect(observers.some(observer => observer.elements.has(followers[0]!))).toBe(true);
+
+    const sweep = readPerfMarks(messages).find(mark => mark.name === "mm-mermaid-recovery-sweep");
+    expect(sweep).toBeDefined();
+    // No error fields: this path installs an observer and renders nothing yet, so the
+    // only honest number is how many of the observed targets are accepted duplicates.
+    expect(sweep!.detail).toEqual({
+      swept: 4,
+      deciding: 2,
+      follower: 2,
+      unscoped: 0,
+    });
+  });
+});

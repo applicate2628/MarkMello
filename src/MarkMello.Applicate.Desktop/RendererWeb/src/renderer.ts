@@ -19,7 +19,8 @@ import {
   classifyMermaidSurface,
   partitionMermaidNodesBySurface,
   resolveLiveDocumentRoot,
-  resolveMermaidMirrors
+  resolveMermaidMirrors,
+  type MermaidSurfacePartition
 } from "./mermaidSurface";
 import { normalizeHljsLanguage } from "./hljsLanguage";
 import { runInitialRenderPipeline, type MathReadinessController, type RendererTheme } from "./initialRenderPipeline";
@@ -1500,6 +1501,45 @@ async function settleMermaidBarrierWork(identity: number): Promise<void> {
   assertFullRenderIdentity(identity);
 }
 
+// TWO EXPORT PATHS BYPASS THE ONE-DECISION-PER-DIAGRAM PARTITION, AND BOTH SAY SO.
+//
+// `renderMermaidNodes` routes every ordinary sweep through
+// partitionMermaidNodesBySurface, so a minimap clone's follower never decides for
+// itself — it receives its live twin's settled slot. The two functions below do not:
+// each hands its whole unpartitioned document-wide sweep onward, so a diagram still
+// unrendered when an export begins is acted on twice, once as its live element and once
+// as the clone's follower, which the sweep collected BEFORE the live twin's mirror push
+// marked it is-rendered and which renderMermaidNode has no idempotency guard to skip.
+//
+//   driveFullRenderBarrier        -> a second real mermaid.render for the follower
+//   recoverMermaidBarrierFailure  -> the follower becomes an IntersectionObserver target
+//                                    and renders on its own account when it intersects
+//
+// This is an ACCEPTED exception, not a regression: baseline has the identical shape at
+// both sites, and a follower resolves no mirrors, so the duplicate replaces a correct
+// mirror with an equivalent one rather than corrupting it. Neither is corrected here.
+// Filtering either sweep would change what the export path RENDERS, and would make a
+// follower's rendered state depend on the push/pull mirror invariant holding at export
+// time rather than on a render it performs itself — a strictly weaker guarantee bought
+// for tidiness on the highest-stakes path.
+//
+// What WAS missing is that the doubling was invisible. A lane counting mermaid.render
+// across an export saw 2N with no way to separate this accepted duplicate from a new
+// defect, and the same doubling reaches the error tally unannounced: because a live
+// failure propagates is-rendered OFF the follower and the follower then fails on its own
+// account, ONE broken diagram is counted TWICE. So the accepted cost is published as the
+// exact numbers to subtract — `swept - follower` is the decision count, and
+// `errors - followerErrors` is the tally the live document alone would produce. Anything
+// left over after those subtractions is a real defect.
+//
+// Classification only. This reads the surfaces; it never filters what is rendered.
+function classifyMermaidSweepSurfaces(nodes: readonly HTMLElement[]): MermaidSurfacePartition {
+  return partitionMermaidNodesBySurface(nodes, {
+    liveRoot: resolveLiveDocumentRoot(document),
+    followerRoot: minimapContent
+  });
+}
+
 async function recoverMermaidBarrierFailure(identity: number): Promise<void> {
   await mermaidLazyRenderQueue.catch(() => undefined);
   await drainActiveMermaidRenderCalls();
@@ -1517,7 +1557,35 @@ async function recoverMermaidBarrierFailure(identity: number): Promise<void> {
   const pendingNodes = Array.from(
     document.querySelectorAll<HTMLElement>("pre.mm-mermaid:not(.is-rendered)")
   );
+  // No error fields: this path installs an observer and renders nothing yet, so the only
+  // honest number is how many of the observed targets are accepted duplicates.
+  const surfaces = classifyMermaidSweepSurfaces(pendingNodes);
+  postPerfMark("mm-mermaid-recovery-sweep", {
+    swept: pendingNodes.length,
+    deciding: surfaces.deciding.length,
+    follower: surfaces.follower,
+    unscoped: surfaces.unscoped
+  });
   installLazyMermaidObserver(pendingNodes, mermaidRenderGeneration, mermaid, identity);
+}
+
+// The barrier's half of the disclosure above. `errors` is the tally actually returned to
+// the host; `followerErrors` is how much of it the minimap clone contributed, so
+// `errors - followerErrors` is the live document's own.
+function postMermaidBarrierSweepMark(
+  surfaces: MermaidSurfacePartition,
+  swept: number,
+  errors: number,
+  followerErrors: number
+): void {
+  postPerfMark("mm-mermaid-barrier-sweep", {
+    swept,
+    deciding: surfaces.deciding.length,
+    follower: surfaces.follower,
+    unscoped: surfaces.unscoped,
+    errors,
+    followerErrors
+  });
 }
 
 async function driveFullRenderBarrier(identity: number): Promise<number> {
@@ -1552,21 +1620,44 @@ async function driveFullRenderBarrier(identity: number): Promise<number> {
   const pendingMermaidNodes = Array.from(
     document.querySelectorAll<HTMLElement>("pre.mm-mermaid:not(.is-rendered)")
   );
+  // Classify the sweep WITHOUT filtering it. With no minimap mounted every node is
+  // deciding, so the mark reports nothing to subtract rather than inventing a
+  // subtraction.
+  const barrierSurfaces = classifyMermaidSweepSurfaces(pendingMermaidNodes);
+  const decidingPendingNodes = new Set(barrierSurfaces.deciding);
   const mermaid = hostWindow.mermaid;
   if (!mermaid) {
     const mermaidErrorCount = pendingMermaidNodes.length;
+    // Every pending node counts as an error on this path, followers included, so the
+    // follower share of the tally is exactly the follower count.
+    postMermaidBarrierSweepMark(
+      barrierSurfaces,
+      pendingMermaidNodes.length,
+      mermaidErrorCount,
+      barrierSurfaces.follower
+    );
     mermaidLifecycleState = { owner: "terminal", identity, mermaidErrorCount };
     return mermaidErrorCount;
   }
 
   let mermaidErrorCount = 0;
+  let followerErrorCount = 0;
   for (const node of pendingMermaidNodes) {
     await trackMermaidRenderCall(node, mermaidGeneration, mermaid);
     assertFullRenderIdentity(identity);
     if (!node.classList.contains("is-rendered")) {
       mermaidErrorCount++;
+      if (!decidingPendingNodes.has(node)) {
+        followerErrorCount++;
+      }
     }
   }
+  postMermaidBarrierSweepMark(
+    barrierSurfaces,
+    pendingMermaidNodes.length,
+    mermaidErrorCount,
+    followerErrorCount
+  );
 
   await drainActiveMermaidRenderCalls();
   await waitForDocumentWarmup();
