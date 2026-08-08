@@ -44,7 +44,8 @@
       thumbTop,
       thumbHeight,
       thumbTravel,
-      thumbSlope
+      thumbSlope,
+      overflowHeight
     };
   }
 
@@ -4934,6 +4935,11 @@
       const target = docScrollTopForCloneY(root, cloneY);
       if (target !== null) {
         window.scrollTo({ top: Math.max(0, Math.min(maxScrollTop, target)), behavior: "instant" });
+        const pinnedContentTranslateY = Math.max(
+          -currentMinimapLayout.overflowHeight,
+          Math.min(0, desiredThumbTop - cloneY * currentMinimapLayout.scale)
+        );
+        minimapContent.style.transform = `translateY(${pinnedContentTranslateY}px) scale(${currentMinimapLayout.scale})`;
         const pinnedTop = Math.max(0, Math.min(currentMinimapLayout.thumbTravel, desiredThumbTop));
         minimapViewport.style.transform = `translateY(${pinnedTop}px)`;
         event.preventDefault();

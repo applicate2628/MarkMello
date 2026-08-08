@@ -30,6 +30,11 @@ describe("renderer minimap panning suppression", () => {
   let rafCallbacks: FrameRequestCallback[];
   let postedHostMessages: unknown[];
   let liveBlockLayoutReadCount: number;
+  // liveBlockLayoutReadCount only sees offsetTop/offsetHeight. docScrollTopForCloneY
+  // (renderer.ts:4086) reads a live block's getBoundingClientRect instead, so the
+  // offset counter is structurally blind to it and its 0 above understates the real
+  // per-frame geometry cost. Count the rect reads separately so the baseline is honest.
+  let liveBlockRectReadCount: number;
 
   beforeEach(async () => {
     vi.resetModules();
@@ -98,6 +103,7 @@ describe("renderer minimap panning suppression", () => {
       document.dispatchEvent(new Event("scroll"));
     });
 
+    liveBlockRectReadCount = 0;
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const element = this;
       if (element.classList.contains("mm-minimap")) {
@@ -113,6 +119,7 @@ describe("renderer minimap panning suppression", () => {
       if (element.hasAttribute("data-mm-block-index")) {
         const blockIndex = Number.parseInt(element.dataset["mmBlockIndex"] ?? "0", 10);
         const inMinimapClone = element.closest(".mm-minimap-content") !== null;
+        if (!inMinimapClone) liveBlockRectReadCount++;
         const top = blockIndex * 1200 - (inMinimapClone ? 0 : document.documentElement.scrollTop);
         return rect(120, top, 720, 1200);
       }
@@ -191,6 +198,7 @@ describe("renderer minimap panning suppression", () => {
     Object.defineProperty(minimap!, "releasePointerCapture", { configurable: true, value: vi.fn() });
 
     liveBlockLayoutReadCount = 0;
+    liveBlockRectReadCount = 0;
     for (const block of Array.from(document.querySelectorAll<HTMLElement>("[data-mm-block-index]"))) {
       const blockIndex = Number.parseInt(block.dataset["mmBlockIndex"] ?? "0", 10);
       const inMinimapClone = block.closest(".mm-minimap-content") !== null;
@@ -221,6 +229,7 @@ describe("renderer minimap panning suppression", () => {
     hostWindow.__mmMathObserverPerfEnabled = true;
     postedHostMessages.length = 0;
     liveBlockLayoutReadCount = 0;
+    liveBlockRectReadCount = 0;
     const initialMathScrollMarks = countMathScrollMarks();
 
     minimap.dispatchEvent(pointerEvent("pointerdown", 10));
@@ -232,6 +241,15 @@ describe("renderer minimap panning suppression", () => {
     const finalDragScrollTop = document.documentElement.scrollTop;
     expect(finalDragScrollTop).toBeGreaterThan(1000);
     expect(liveBlockLayoutReadCount).toBe(0);
+    // Measured baseline, NOT an aspiration: this fixture ships viewerChromeEnabled:false,
+    // so shouldShowMinimap is false at renderer.ts:3878, updateMinimapViewportCore leaves
+    // currentMinimapLayout null (renderer.ts:4176), the guard at renderer.ts:4416 is false,
+    // and the drag runs the LEGACY FALLBACK (renderer.ts:4457-4462) — which never calls
+    // docScrollTopForCloneY, hence never reaches the getBoundingClientRect at
+    // renderer.ts:4086. So 0 here is a fact about which path this test covers, not a
+    // claim that panning is rect-read-free; the block-anchor path costs one rect read
+    // per move, asserted in vitest/rendererMinimapDragContentPin.test.ts.
+    expect(liveBlockRectReadCount).toBe(0);
     expect(countMathScrollMarks()).toBe(initialMathScrollMarks);
     // The host scrollbar overlay tracks the live drag: the scroll POSITION is
     // published each suppressed frame (2 pointermoves -> 2 messages), so the
@@ -247,6 +265,11 @@ describe("renderer minimap panning suppression", () => {
     minimap.dispatchEvent(pointerEvent("pointerup", 210));
     flushQueuedRafs();
 
+    // Still 0 after the release flush, for the same reason: updateMinimapViewportCore
+    // returns at the minimapRoot.hidden check (renderer.ts:4175) before it can reach
+    // getDocumentViewportTopCloneY, whose per-block getBoundingClientRect
+    // (topVisibleBlockIndex.ts:119) is the other live-block rect reader.
+    expect(liveBlockRectReadCount).toBe(0);
     expect(document.documentElement.scrollTop).toBe(finalDragScrollTop);
     expect(liveBlockLayoutReadCount).toBeGreaterThan(0);
     expect(countMathScrollMarks()).toBe(initialMathScrollMarks + 1);

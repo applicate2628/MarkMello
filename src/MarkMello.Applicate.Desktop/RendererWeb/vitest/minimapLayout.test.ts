@@ -189,3 +189,136 @@ describe("calculateMinimapViewportLayout thumbSlope", () => {
     expect(unscrollableWithOverflow!.thumbSlope).toBe(1);
   });
 });
+
+// The minimap drag pins BOTH surfaces itself, because the scroll-driven
+// updateMinimapViewport that would normally write them is suppressed for the whole
+// gesture (269cc51). The indicator pin has existed since 250bd01; the content pin
+// is its missing twin, and these tests are the contract that keeps the twin exact.
+//
+// The pin must be computable from CACHED constants plus the cursor alone — it may
+// not re-run the layout, because re-running it is exactly the per-frame work the
+// suppression exists to avoid.
+describe("drag-time content pin", () => {
+  // From minimapLayout's own forward map: rawThumbTop = scrollTop*scale +
+  // contentTranslateY. The drag knows where it wants the indicator (desiredThumbTop,
+  // straight from the cursor) and derives cloneY = desiredThumbTop/thumbSlope. Solve
+  // the forward map for contentTranslateY at that same point and the pin falls out
+  // with no division and no layout call. The clamp reproduces the scrollProgress
+  // clamp inside calculateMinimapViewportLayout.
+  const pinnedContentTranslateY = (
+    desiredThumbTop: number,
+    cloneY: number,
+    scale: number,
+    overflowHeight: number
+  ): number => Math.max(-overflowHeight, Math.min(0, desiredThumbTop - cloneY * scale));
+
+  // Every geometry is a real one. The first is the operator's own, read off the
+  // 2026-08-08 CDP drag run; the rest are the regimes that break naive variants.
+  const GEOMETRIES = [
+    {
+      name: "operator's measured geometry (2026-08-08 drag run A)",
+      minimapWidth: 136,
+      minimapHeight: 1107,
+      documentWidth: 1334.03,
+      documentHeight: 34021,
+      viewportHeight: 1235
+    },
+    {
+      // viewportHeight*scale falls under DEFAULT_MINIMUM_THUMB_HEIGHT, so thumbTravel
+      // is capped by maximumClampedThumbTop (1085) rather than maximumRawThumbTop
+      // (1100.88). This is the ONLY regime that catches a pin fed the CLAMPED indicator
+      // top instead of the raw desired one — measured worst error 13.1 px, and it bites
+      // in a narrow band near the bottom of the track, which is why the sweep below is
+      // fine-grained. The operator's own geometry has all three caps equal and shows
+      // exactly 0.000 px, so it cannot catch this on its own.
+      name: "minimum-thumb-height floor (the two thumb caps disagree)",
+      minimapWidth: 136,
+      minimapHeight: 1107,
+      documentWidth: 1334.03,
+      documentHeight: 120000,
+      viewportHeight: 60
+    },
+    {
+      // Projected content is shorter than the minimap window, so it never pans.
+      name: "projection fits the window (overflowHeight is zero)",
+      minimapWidth: 80,
+      minimapHeight: 300,
+      documentWidth: 720,
+      documentHeight: 2400,
+      viewportHeight: 600
+    }
+  ];
+
+  for (const geometry of GEOMETRIES) {
+    it(`pins content exactly as the canonical layout would — ${geometry.name}`, () => {
+      const atRest = calculateMinimapViewportLayout({ ...geometry, scrollTop: 0 });
+      expect(atRest).not.toBeNull();
+
+      const { scale, thumbSlope, overflowHeight } = atRest!;
+      const maximumCloneScroll = Math.max(0, geometry.documentHeight - geometry.viewportHeight);
+
+      // Sweep the whole track, and overshoot both ends: a drag hands in a raw cursor
+      // position, so out-of-range input is normal, not exceptional. The step is fine
+      // because the clamped-top defect lives in a narrow band near the bottom — a
+      // 40-step sweep steps straight over it and reports a false pass.
+      for (let step = -40; step <= 440; step += 1) {
+        const cloneY = (maximumCloneScroll * step) / 400;
+        const desiredThumbTop = cloneY * thumbSlope;
+
+        const canonical = calculateMinimapViewportLayout({ ...geometry, scrollTop: cloneY });
+        expect(canonical).not.toBeNull();
+
+        expect(pinnedContentTranslateY(desiredThumbTop, cloneY, scale, overflowHeight))
+          .toBeCloseTo(canonical!.contentTranslateY, 9);
+      }
+    });
+  }
+
+  it("rejects a pin computed from DOCUMENT-space scroll progress", () => {
+    // The trap this test exists to keep shut. overflowHeight is derived from the
+    // CLONE's height; pairing it with progress measured against the live document's
+    // scrollHeight only agrees while the two happen to be equal. They are equal once
+    // the document has settled — and NOT equal in the window right after open, where
+    // content-visibility is still estimating block heights. Measured on this corpus:
+    // 37090 at grab versus 34021 once settled, with an unchanged block count.
+    const geometry = GEOMETRIES[0];
+    const layout = calculateMinimapViewportLayout({ ...geometry, scrollTop: 0 })!;
+    const unsettledDocumentHeight = 37090;
+
+    // Drag all the way to the bottom of the clone. The two forms agree at the top and
+    // diverge most here, so the midpoint would have hidden the whole defect.
+    const cloneY = geometry.documentHeight - geometry.viewportHeight;
+
+    const canonical = calculateMinimapViewportLayout({ ...geometry, scrollTop: cloneY })!;
+    const clonePin = pinnedContentTranslateY(
+      cloneY * layout.thumbSlope, cloneY, layout.scale, layout.overflowHeight);
+    const documentSpacePin =
+      -(cloneY / (unsettledDocumentHeight - geometry.viewportHeight)) * layout.overflowHeight;
+
+    // The clone-space pin is exact wherever the drag puts it.
+    expect(clonePin).toBeCloseTo(canonical.contentTranslateY, 9);
+    expect(clonePin).toBeCloseTo(-layout.overflowHeight, 9);
+
+    // The document-space form, fed the same physical position, lands 202 px short —
+    // 18% of the minimap's own height, and it never reaches the bottom at all.
+    expect(Math.abs(documentSpacePin - clonePin)).toBeGreaterThan(200);
+    expect(documentSpacePin).toBeGreaterThan(-layout.overflowHeight);
+  });
+
+  it("returns the pan range the drag needs, and it is zero when nothing pans", () => {
+    const pans = calculateMinimapViewportLayout({ ...GEOMETRIES[0], scrollTop: 0 })!;
+    expect(pans.overflowHeight).toBeCloseTo(
+      GEOMETRIES[0].documentHeight * pans.scale - GEOMETRIES[0].minimapHeight, 9);
+    expect(pans.overflowHeight).toBeGreaterThan(0);
+
+    // Fully scrolled, the content sits at exactly -overflowHeight.
+    const atBottom = calculateMinimapViewportLayout({
+      ...GEOMETRIES[0],
+      scrollTop: GEOMETRIES[0].documentHeight - GEOMETRIES[0].viewportHeight
+    })!;
+    expect(atBottom.contentTranslateY).toBeCloseTo(-pans.overflowHeight, 9);
+
+    const fits = calculateMinimapViewportLayout({ ...GEOMETRIES[2], scrollTop: 0 })!;
+    expect(fits.overflowHeight).toBe(0);
+  });
+});

@@ -22,6 +22,13 @@ export type MinimapViewportLayout = {
   // so the effective slope is (scale - overflowHeight/maxScroll), NOT scale. Drag-to-pan
   // must invert with THIS slope to keep the grabbed point under the cursor.
   thumbSlope: number;
+  // How far the projected content can pan inside the minimap window, i.e. the
+  // range contentTranslateY moves through: 0 at the top, -overflowHeight at the
+  // bottom. Returned so a drag can pin the content from cached constants without
+  // re-running the whole layout; the drag's clamp reproduces the scrollProgress
+  // clamp below. Zero when the projection already fits, in which case the content
+  // never pans at all.
+  overflowHeight: number;
 };
 
 const DEFAULT_MINIMUM_THUMB_HEIGHT = 22;
@@ -77,6 +84,7 @@ export function calculateMinimapViewportLayout(input: MinimapViewportLayoutInput
     thumbTop,
     thumbHeight,
     thumbTravel,
-    thumbSlope
+    thumbSlope,
+    overflowHeight
   };
 }

@@ -4311,8 +4311,12 @@ function scrollFromMinimapClientY(clientY: number): void {
   // below would land on the wrong block now that the forward map is non-linear).
   // A bounded rAF settle re-aims once an off-screen content-visibility-collapsed
   // target block renders its true height (the first pass used the c-v estimate).
-  // NOTE: the pan/grab DRAG (handleMinimapPointerMove) intentionally stays on the
-  // legacy linear math — a continuous gesture with live feedback, no regression.
+  // NOTE: the pan/grab DRAG (handleMinimapPointerMove) uses the same block-anchor
+  // math on its primary path; only its fallback, taken when no clone layout is
+  // available, is still linear. It cannot lean on the scroll-driven update either —
+  // that is suppressed for the whole gesture — so it pins both minimap surfaces
+  // itself. This note previously claimed the drag was linear WITH live feedback;
+  // both halves had stopped being true.
   if (currentMinimapLayout && minimapContent) {
     const cloneYTarget = (minimapY - currentMinimapLayout.contentTranslateY) / currentMinimapLayout.scale;
     const firstTarget = docScrollTopForCloneY(root, cloneYTarget);
@@ -4416,10 +4420,33 @@ function handleMinimapPointerMove(event: PointerEvent): void {
     const target = docScrollTopForCloneY(root, cloneY);
     if (target !== null) {
       window.scrollTo({ top: Math.max(0, Math.min(maxScrollTop, target)), behavior: "instant" as ScrollBehavior });
-      // Optimistic pin: paint the indicator at the cursor's clamped position THIS frame
-      // so a fast flick has no one-frame lag. The scroll-driven updateMinimapViewport
-      // reconciles it to the canonical thumbTop next frame (≈ identical — the slope is
-      // exact), so this is a transient gesture overlay, not a second source of truth.
+
+      // Optimistic pin of BOTH surfaces, from the one cursor-derived quantity above.
+      // updateMinimapViewport — which normally writes both — is suppressed for the whole
+      // panning drag, so a surface left unpinned simply freezes until pointerup. The
+      // indicator has been pinned since 250bd01; the content was not, which froze the
+      // thumbnail under a moving indicator and made it point at the wrong region.
+      //
+      // cloneY is exactly what the canonical path receives as its scrollTop. Solving the
+      // forward map (minimapLayout.ts:65, rawThumbTop = scrollTop*scale + contentTranslateY)
+      // at rawThumbTop = desiredThumbTop gives contentTranslateY = desiredThumbTop -
+      // cloneY*scale, and the [-overflowHeight, 0] clamp reproduces the scrollProgress
+      // clamp. So the release flush writes the SAME value: no snap, by construction.
+      //
+      // Feed the UNCLAMPED desiredThumbTop here, NOT pinnedTop below. Where thumbTravel is
+      // capped by maximumClampedThumbTop rather than maximumRawThumbTop the two differ, and
+      // reusing pinnedTop under-pans the content by up to ~13 px.
+      //
+      // Costs one style write per move and nothing else: no geometry read, no layout
+      // (measured 0 layouts over ~49k writes, 0.0033 ms each), and the clone cannot realize
+      // content-visibility because those rules are scoped to body > main.mm-document and the
+      // clone hangs below aside.mm-minimap.
+      const pinnedContentTranslateY = Math.max(
+        -currentMinimapLayout.overflowHeight,
+        Math.min(0, desiredThumbTop - cloneY * currentMinimapLayout.scale));
+      minimapContent.style.transform =
+        `translateY(${pinnedContentTranslateY}px) scale(${currentMinimapLayout.scale})`;
+
       const pinnedTop = Math.max(0, Math.min(currentMinimapLayout.thumbTravel, desiredThumbTop));
       minimapViewport.style.transform = `translateY(${pinnedTop}px)`;
       event.preventDefault();
