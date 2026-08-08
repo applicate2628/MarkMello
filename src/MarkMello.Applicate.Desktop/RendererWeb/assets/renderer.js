@@ -2089,7 +2089,7 @@
   var liveDocumentBlockElementIndex = createBlockElementIndex([]);
   var liveDocumentBlockElementsStale = true;
   var PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET = 5e5;
-  var PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES = 12;
+  var PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES = 12;
   function cloneHeadingPayload(heading) {
     return {
       ...heading,
@@ -2120,6 +2120,10 @@
   }
   function createProcessedDocumentCacheKey(html, theme) {
     return `${theme}|${html.length}|${hashDocumentHtml(html)}`;
+  }
+  function readProcessedDocumentCacheKeyTheme(cacheKey) {
+    const separatorIndex = cacheKey.indexOf("|");
+    return separatorIndex > 0 ? cacheKey.slice(0, separatorIndex) : "";
   }
   function getCachedProcessedDocumentFragment(cacheKey) {
     const cached = processedDocumentCache.get(cacheKey);
@@ -2173,10 +2177,11 @@
       headings: lastExtractedHeadings.map(cloneHeadingPayload),
       minimapSnapshot
     });
-    const { totalWeight, evicted, overBudget } = evictProcessedDocumentCacheEntries(
+    const { totalWeight, evicted, overBudget, staleEntries } = evictProcessedDocumentCacheEntries(
       processedDocumentCache,
       cacheKey,
-      pinnedIncomingKey
+      pinnedIncomingKey,
+      getCurrentTheme()
     );
     currentDocumentCacheKey = null;
     postPerfMark("mm-document-cache-store", {
@@ -2187,37 +2192,66 @@
       totalWeight,
       elementWalkMs,
       evicted,
-      overBudget
+      overBudget,
+      staleEntries
     });
   }
-  function evictProcessedDocumentCacheEntries(cache, justStoredKey, pinnedIncomingKey) {
+  function evictProcessedDocumentCacheEntries(cache, justStoredKey, pinnedIncomingKey, currentTheme) {
     let totalWeight = 0;
-    for (const entry of cache.values()) {
+    let staleEntries = 0;
+    for (const [key, entry] of cache) {
       totalWeight += entry.weight;
+      if (readProcessedDocumentCacheKeyTheme(key) !== currentTheme) {
+        staleEntries++;
+      }
     }
     let evicted = 0;
-    while (totalWeight > PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET || cache.size > PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES) {
+    for (; ; ) {
+      const overBudgetNow = totalWeight > PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET;
+      const overStaleCeilingNow = staleEntries > PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES;
+      if (!overBudgetNow && !overStaleCeilingNow) {
+        break;
+      }
       let victimKey;
       let victimWeight = 0;
+      let victimIsStale = false;
       for (const [key, entry] of cache) {
         if (key === justStoredKey || key === pinnedIncomingKey) {
           continue;
         }
+        if (readProcessedDocumentCacheKeyTheme(key) === currentTheme) {
+          continue;
+        }
         victimKey = key;
         victimWeight = entry.weight;
+        victimIsStale = true;
         break;
+      }
+      if (victimKey === void 0 && overBudgetNow) {
+        for (const [key, entry] of cache) {
+          if (key === justStoredKey || key === pinnedIncomingKey) {
+            continue;
+          }
+          victimKey = key;
+          victimWeight = entry.weight;
+          break;
+        }
       }
       if (victimKey === void 0) {
         break;
       }
       cache.delete(victimKey);
       totalWeight -= victimWeight;
+      if (victimIsStale) {
+        staleEntries--;
+      }
       evicted++;
     }
     return {
       totalWeight,
       evicted,
-      overBudget: totalWeight > PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET
+      overBudget: totalWeight > PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET,
+      staleEntries
     };
   }
   function applyViewerChromeState() {

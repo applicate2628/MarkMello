@@ -305,7 +305,27 @@ const PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET = 500_000;
 // generation of entries; cheap ones would accumulate under budget forever in an
 // app-lifetime host. The two caps bound different failure modes and neither
 // replaces the other.
-const PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES = 12;
+//
+// So this one counts ONLY the entries that failure mode produces: entries the
+// generation now on screen can never reach. It is not a cache capacity.
+//
+// It used to count every entry, and that is the defect this constant now
+// exists to avoid. MEASURED 2026-08-05 on a live Release build, both
+// repetitions agreeing exactly: the operator's session holds 14 documents in a
+// SINGLE theme, so there were no orphans at all — yet the ceiling produced 0
+// hits, 28 misses and 29 evictions, while `overBudget` was false on all 82
+// stores at a peak weight of 470 316 against the 500 000 above. It was evicting
+// working documents to bound a failure mode that was not occurring, and it
+// pre-empted the one cap that IS the memory guarantee. Raising the number
+// instead would have re-opened the accumulation the cap was written to prevent,
+// and would have left the same arbitrary ceiling waiting one session size
+// further out.
+//
+// 12 is carried over unchanged from that whole-cache cap. Applied to orphans
+// alone it can only be MORE permissive than what shipped, on both axes: the
+// orphan set gets a full 12 that it previously shared with live documents, and
+// live documents are bounded by weight rather than by count.
+const PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES = 12;
 type ProcessedDocumentCacheEntry = {
   fragment: DocumentFragment;
   // Top-level children of main.mm-document only. A live diagnostic contract:
@@ -366,6 +386,30 @@ function hashDocumentHtml(html: string): string {
 
 function createProcessedDocumentCacheKey(html: string, theme: RendererTheme): string {
   return `${theme}|${html.length}|${hashDocumentHtml(html)}`;
+}
+
+// Reads the generation back out of a key, and lives next to the constructor
+// above because the two are one contract.
+//
+// PRODUCTION KEYS ARE NOT BUILT HERE. The host builds them —
+// `ApplicateRendererDocumentCacheKeys.Create` (:11) shapes
+// `{theme}|{identityHash}|{htmlLength}|{bodyHash}` and
+// ApplicateWebMarkdownDocumentView sends it as `load-document.cacheKey`; the
+// renderer's own three-segment key above is only the fallback for a load that
+// arrived without one. Both put the theme first, `|`-delimited, and both draw it
+// from the same three tokens (GetThemeName:4791-4796 returns exactly "dark" |
+// "classic-white" | "light"), so the first segment is the generation under
+// either producer.
+//
+// A key in neither shape yields "" and therefore reads as unreachable. That
+// direction is deliberate: if the layout ever drifts on either side of the
+// boundary, the ceiling degrades to the whole-cache cap that shipped before
+// rather than silently switching itself off. `staleEntries` on
+// mm-document-cache-store is what makes the drift visible — staleEntries equal
+// to entries with no theme switch in the session is the tell.
+function readProcessedDocumentCacheKeyTheme(cacheKey: string): string {
+  const separatorIndex = cacheKey.indexOf("|");
+  return separatorIndex > 0 ? cacheKey.slice(0, separatorIndex) : "";
 }
 
 function getCachedProcessedDocumentFragment(cacheKey: string): DocumentFragment | undefined {
@@ -453,15 +497,28 @@ function preserveCurrentProcessedDocument(pinnedIncomingKey?: string | null): vo
   });
   // Synchronous at the store site. `totalWeight` comes back describing the cache
   // that is actually live, so nothing here re-sums it.
-  const { totalWeight, evicted, overBudget } = evictProcessedDocumentCacheEntries(
+  //
+  // The generation handed over is the theme ON SCREEN, read at this instant.
+  // applyLoadDocument calls this BEFORE it applies the incoming theme
+  // (loadDocument.ts:82, then :85-87), so on the one load that changes theme the
+  // outgoing generation is still classified as reachable and only becomes
+  // orphaned at the NEXT store. That one-store lag is deliberate: at this
+  // instant the page really is still that theme, and the incoming key is pinned
+  // below regardless of how it classifies.
+  const { totalWeight, evicted, overBudget, staleEntries } = evictProcessedDocumentCacheEntries(
     processedDocumentCache,
     cacheKey,
-    pinnedIncomingKey);
+    pinnedIncomingKey,
+    getCurrentTheme());
   currentDocumentCacheKey = null;
   // Additive: `entries` and `nodeCount` keep their existing meaning because the
   // open filing's measurements are read against them. `evicted` and `overBudget`
   // are new — `overBudget` is how a knowingly-exceeded budget (a single document
   // heavier than the whole budget) is disclosed rather than hidden.
+  // `staleEntries` is how many of `entries` the theme on screen cannot reach: it
+  // is the only cap the ceiling now applies to, so without it an eviction driven
+  // by that ceiling is indistinguishable from one driven by weight, and a broken
+  // key classification is indistinguishable from a genuine theme switch.
   postPerfMark("mm-document-cache-store", {
     entries: processedDocumentCache.size,
     nodeCount: nodes.length,
@@ -471,6 +528,7 @@ function preserveCurrentProcessedDocument(pinnedIncomingKey?: string | null): vo
     elementWalkMs,
     evicted,
     overBudget,
+    staleEntries,
   });
 }
 
@@ -486,45 +544,99 @@ function preserveCurrentProcessedDocument(pinnedIncomingKey?: string | null): vo
 //
 // The one sum of `weight` in this whole path happens here and is then maintained
 // by decrement, so the returned total always describes the cache that is
-// actually live once eviction has finished.
+// actually live once eviction has finished. `staleEntries` is counted and
+// maintained the same way, against `currentTheme` — the generation the page is
+// displaying, which is what decides whether an entry can ever be asked for
+// again.
+//
+// The two caps evict from DIFFERENT sets, and that is the whole point:
+//   - the weight budget is the memory guarantee and may reach any entry;
+//   - the stale ceiling may reach only entries the current generation cannot,
+//     because bounding orphans is the only thing it was ever written to do.
+// An orphan is spent before a live document under either condition: until the
+// theme changes back it is worth nothing, whereas every hit in this generation
+// must come from a live entry.
 function evictProcessedDocumentCacheEntries<TEntry extends { weight: number }>(
   cache: Map<string, TEntry>,
   justStoredKey: string,
   pinnedIncomingKey: string | null | undefined,
-): { totalWeight: number; evicted: number; overBudget: boolean } {
+  currentTheme: string,
+): { totalWeight: number; evicted: number; overBudget: boolean; staleEntries: number } {
   let totalWeight = 0;
-  for (const entry of cache.values()) {
+  let staleEntries = 0;
+  for (const [key, entry] of cache) {
     totalWeight += entry.weight;
+    if (readProcessedDocumentCacheKeyTheme(key) !== currentTheme) {
+      staleEntries++;
+    }
   }
 
   let evicted = 0;
-  while (totalWeight > PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET
-    || cache.size > PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES) {
+  for (;;) {
+    const overBudgetNow = totalWeight > PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET;
+    const overStaleCeilingNow = staleEntries > PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES;
+    if (!overBudgetNow && !overStaleCeilingNow) {
+      break;
+    }
+
     let victimKey: string | undefined;
     let victimWeight = 0;
+    let victimIsStale = false;
     // Map iterates in insertion order and every store re-inserts its key, so
     // the first admissible entry is the least recently stored.
+    //
+    // Pass 1 — the least recently stored ORPHAN. Preferred under either
+    // condition, and the only thing that can satisfy the stale ceiling: evicting
+    // a live entry would not lower `staleEntries`, so letting the ceiling reach
+    // one would both miss its target and never terminate.
     for (const [key, entry] of cache) {
       if (key === justStoredKey || key === pinnedIncomingKey) {
         continue;
       }
 
+      if (readProcessedDocumentCacheKeyTheme(key) === currentTheme) {
+        continue;
+      }
+
       victimKey = key;
       victimWeight = entry.weight;
+      victimIsStale = true;
       break;
+    }
+
+    // Pass 2 — only the weight budget may reach a live entry, and only once
+    // there is no orphan left to spend instead. This is the answer to "every
+    // entry belongs to the current theme and the count is over the ceiling": the
+    // ceiling does not apply, the budget alone decides, and if the budget is
+    // satisfied nothing is evicted at all.
+    if (victimKey === undefined && overBudgetNow) {
+      for (const [key, entry] of cache) {
+        if (key === justStoredKey || key === pinnedIncomingKey) {
+          continue;
+        }
+
+        victimKey = key;
+        victimWeight = entry.weight;
+        break;
+      }
     }
 
     // Termination guard: nothing left that may be evicted. A single document
     // heavier than the whole budget lands here and is KEPT, knowingly over
     // budget. Refusing to store it would make heavy documents permanently
     // uncacheable — strictly worse than the count cap this replaces, which
-    // always admitted at least one entry regardless of its size.
+    // always admitted at least one entry regardless of its size. An orphan
+    // ceiling that only the pinned and just-stored entries exceed lands here
+    // too, for the same reason.
     if (victimKey === undefined) {
       break;
     }
 
     cache.delete(victimKey);
     totalWeight -= victimWeight;
+    if (victimIsStale) {
+      staleEntries--;
+    }
     evicted++;
   }
 
@@ -532,6 +644,7 @@ function evictProcessedDocumentCacheEntries<TEntry extends { weight: number }>(
     totalWeight,
     evicted,
     overBudget: totalWeight > PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET,
+    staleEntries,
   };
 }
 
@@ -6629,7 +6742,7 @@ function setFullRenderBarrierFailureForTesting(reason: unknown | null): void {
 }
 
 export {
-  PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES,
+  PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES,
   PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET,
   captureRenderedHtmlSnapshot,
   enqueueLazyMermaidRender,

@@ -7,15 +7,17 @@ type EvictionResult = {
   totalWeight: number;
   evicted: number;
   overBudget: boolean;
+  staleEntries: number;
 };
 
 type RendererCacheInternals = {
   PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET: number;
-  PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES: number;
+  PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES: number;
   evictProcessedDocumentCacheEntries: (
     cache: Map<string, { weight: number }>,
     justStoredKey: string,
     pinnedIncomingKey: string | null | undefined,
+    currentTheme: string,
   ) => EvictionResult;
 };
 
@@ -26,7 +28,7 @@ function requireCacheInternals(rendererModule: object): RendererCacheInternals {
   const candidate = rendererModule as Partial<RendererCacheInternals>;
   if (typeof candidate.evictProcessedDocumentCacheEntries !== "function"
     || typeof candidate.PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET !== "number"
-    || typeof candidate.PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES !== "number") {
+    || typeof candidate.PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES !== "number") {
     throw new Error("renderer.ts does not export the processed-document cache budget internals");
   }
 
@@ -81,6 +83,19 @@ function weighedCache(weights: Array<[string, number]>): Map<string, { weight: n
   return new Map(weights.map(([key, weight]) => [key, { weight }]));
 }
 
+// Production cache keys are built by the HOST, not by the renderer:
+// ApplicateRendererDocumentCacheKeys.Create (:11) shapes them
+// `{theme}|{identityHash}|{htmlLength}|{bodyHash}`, and the renderer builds its
+// own `{theme}|{htmlLength}|{bodyHash}` only when the host sent none
+// (renderer.ts createProcessedDocumentCacheKey). BOTH put the theme first,
+// `|`-delimited, and both draw it from the same three tokens
+// (ApplicateWebMarkdownDocumentView.GetThemeName:4791-4796 returns exactly
+// "dark" | "classic-white" | "light"). These fixtures use the host's four-segment
+// shape because that is what ships.
+function themedKey(theme: string, documentName: string): string {
+  return `${theme}|${documentName}|2048|deadbeef`;
+}
+
 function residentWeight(cache: Map<string, { weight: number }>): number {
   let sum = 0;
   for (const entry of cache.values()) {
@@ -104,38 +119,48 @@ describe("processed-document cache weight budget", () => {
     const { rendererModule } = await loadRendererWithMessages();
     const {
       PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET: budget,
-      PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES: maxEntries,
+      PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES: maxStaleEntries,
       evictProcessedDocumentCacheEntries: evict,
     } = requireCacheInternals(rendererModule);
 
     // The sizing decision itself, pinned. 500 000 holds the operator's whole
     // measured 7-document session (489 548 on the minimap host) and stays under
-    // the ceiling rule `<= 4 x heaviest document` (4 x 242 538 = 970 152).
+    // the ceiling rule `<= 4 x heaviest document` (4 x 242 538 = 970 152). The
+    // budget is the memory guarantee and this change does not move it.
     expect(budget).toBe(500_000);
-    expect(maxEntries).toBe(12);
+    // Carried over unchanged from the whole-cache cap it replaces, so the ceiling
+    // can only be more permissive than what shipped — never less.
+    expect(maxStaleEntries).toBe(12);
 
     // An arbitrary store/evict sequence: distinct weights, insertion order
-    // meaningful, over budget on purpose so several entries have to go.
+    // meaningful, over budget on purpose so several entries have to go. Every
+    // entry belongs to the theme on screen, so this is the budget acting alone,
+    // exactly as it did before the ceiling was scoped to orphans.
     const cache = weighedCache([
-      ["a", 90_000],
-      ["b", 130_000],
-      ["c", 70_000],
-      ["d", 185_160],
-      ["e", 242_538],
+      [themedKey("light", "a"), 90_000],
+      [themedKey("light", "b"), 130_000],
+      [themedKey("light", "c"), 70_000],
+      [themedKey("light", "d"), 185_160],
+      [themedKey("light", "e"), 242_538],
     ]);
     expect(residentWeight(cache)).toBe(717_698);
 
-    const result = evict(cache, "e", null);
+    const result = evict(cache, themedKey("light", "e"), null, "light");
 
     // Dropping "a" (90 000) then "b" (130 000) is the least that gets under
     // 500 000; "c" must therefore survive.
-    expect([...cache.keys()]).toEqual(["c", "d", "e"]);
+    expect([...cache.keys()]).toEqual([
+      themedKey("light", "c"),
+      themedKey("light", "d"),
+      themedKey("light", "e"),
+    ]);
     expect(result.evicted).toBe(2);
     // The accounting is maintained incrementally across the evictions rather
     // than re-summed, so this is the assertion that catches a bad decrement.
     expect(result.totalWeight).toBe(497_698);
     expect(result.totalWeight).toBe(residentWeight(cache));
     expect(result.overBudget).toBe(false);
+    expect(result.staleEntries).toBe(0);
   });
 
   it("stores an entry heavier than the whole budget, discloses the overshoot, and terminates", async () => {
@@ -149,15 +174,15 @@ describe("processed-document cache weight budget", () => {
     // uncacheable — strictly worse than the count cap it replaces, which always
     // admitted at least one entry regardless of size.
     const cache = weighedCache([
-      ["old", 40_000],
-      ["huge", budget + 1],
+      [themedKey("light", "old"), 40_000],
+      [themedKey("light", "huge"), budget + 1],
     ]);
 
-    const result = evict(cache, "huge", null);
+    const result = evict(cache, themedKey("light", "huge"), null, "light");
 
-    expect(cache.has("huge")).toBe(true);
-    expect(cache.get("huge")!.weight).toBe(budget + 1);
-    expect(cache.has("old")).toBe(false);
+    expect(cache.has(themedKey("light", "huge"))).toBe(true);
+    expect(cache.get(themedKey("light", "huge"))!.weight).toBe(budget + 1);
+    expect(cache.has(themedKey("light", "old"))).toBe(false);
     expect(result.evicted).toBe(1);
     expect(result.totalWeight).toBe(budget + 1);
     expect(result.overBudget).toBe(true);
@@ -174,50 +199,198 @@ describe("processed-document cache weight budget", () => {
     // Both survivors are non-evictable, so the loop has no admissible victim
     // and must exit on its termination guard instead of spinning.
     const cache = weighedCache([
-      ["incoming", budget],
-      ["filler", 10_000],
-      ["stored", budget],
+      [themedKey("light", "incoming"), budget],
+      [themedKey("light", "filler"), 10_000],
+      [themedKey("light", "stored"), budget],
     ]);
 
-    const result = evict(cache, "stored", "incoming");
+    const result = evict(cache, themedKey("light", "stored"), themedKey("light", "incoming"), "light");
 
-    expect(cache.has("stored")).toBe(true);
-    expect(cache.has("incoming")).toBe(true);
-    expect(cache.has("filler")).toBe(false);
+    expect(cache.has(themedKey("light", "stored"))).toBe(true);
+    expect(cache.has(themedKey("light", "incoming"))).toBe(true);
+    expect(cache.has(themedKey("light", "filler"))).toBe(false);
     expect(result.evicted).toBe(1);
     expect(result.overBudget).toBe(true);
     expect(result.totalWeight).toBe(budget * 2);
   });
 
-  it("binds on the entry ceiling when many tiny documents stay well under budget", async () => {
+  it("keeps a whole one-theme session resident when only the entry count would have evicted it", async () => {
     const { rendererModule } = await loadRendererWithMessages();
     const {
       PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET: budget,
-      PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES: maxEntries,
+      PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES: maxStaleEntries,
       evictProcessedDocumentCacheEntries: evict,
     } = requireCacheInternals(rendererModule);
 
-    // The cache key embeds the theme, so a theme switch orphans a whole
-    // generation of cheap entries. Nothing about their weight would ever evict
-    // them; only the count ceiling can.
-    const overshoot = 8;
+    // THE DEFECT, as measured on a live Release build 2026-08-05 with both
+    // repetitions agreeing exactly: the operator's session holds 14 documents in
+    // ONE theme, and the ceiling counted every entry — 0 hits, 28 misses, 29
+    // evictions — while `overBudget` was false on all 82 stores at a peak weight
+    // of 470 316 against this 500 000 budget. The budget, which is the memory
+    // guarantee, never came close to binding; an entry count did, and it evicted
+    // working documents to bound a failure mode that was not occurring.
+    const documentCount = 14;
+    const perDocumentWeight = 33_594;
     const entries: Array<[string, number]> = [];
-    for (let index = 0; index < maxEntries + overshoot; index++) {
-      entries.push([`tiny-${index}`, 10]);
+    for (let index = 0; index < documentCount; index++) {
+      entries.push([themedKey("light", `doc-${index}`), perDocumentWeight]);
     }
     const cache = weighedCache(entries);
-    const justStored = `tiny-${maxEntries + overshoot - 1}`;
+    const justStored = themedKey("light", `doc-${documentCount - 1}`);
+
+    // Fixture sanity: the count is over the ceiling and the weight is the
+    // measured peak, comfortably under budget. Both must hold or the test proves
+    // nothing about which cap fires.
+    expect(documentCount).toBeGreaterThan(maxStaleEntries);
+    expect(residentWeight(cache)).toBe(470_316);
     expect(residentWeight(cache)).toBeLessThan(budget);
 
-    const result = evict(cache, justStored, null);
+    const result = evict(cache, justStored, null, "light");
 
-    expect(cache.size).toBe(maxEntries);
-    expect(result.evicted).toBe(overshoot);
+    expect(cache.size).toBe(documentCount);
+    expect([...cache.keys()]).toEqual(entries.map(([key]) => key));
+    expect(result.evicted).toBe(0);
+    expect(result.staleEntries).toBe(0);
     expect(result.overBudget).toBe(false);
     expect(result.totalWeight).toBe(residentWeight(cache));
-    // The survivors are the most recently stored, in insertion order.
-    expect([...cache.keys()]).toEqual(
-      entries.slice(overshoot).map(([key]) => key));
+  });
+
+  it("still bounds an orphaned generation that no weight would ever evict", async () => {
+    const { rendererModule } = await loadRendererWithMessages();
+    const {
+      PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET: budget,
+      PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES: maxStaleEntries,
+      evictProcessedDocumentCacheEntries: evict,
+    } = requireCacheInternals(rendererModule);
+
+    // The failure mode the ceiling exists for, and the one that must survive
+    // scoping it: the key embeds the theme, so a theme switch orphans a whole
+    // generation at once, and nothing about a cheap orphan's weight would ever
+    // evict it in an app-lifetime host. Trading the defect above for THIS is the
+    // outcome this test refuses.
+    const overshoot = 8;
+    const orphans: Array<[string, number]> = [];
+    for (let index = 0; index < maxStaleEntries + overshoot; index++) {
+      orphans.push([themedKey("dark", `orphan-${index}`), 10]);
+    }
+    const live: Array<[string, number]> = [
+      [themedKey("light", "live-old"), 10],
+      [themedKey("light", "live-new"), 10],
+    ];
+    const cache = weighedCache([...orphans, ...live]);
+    expect(residentWeight(cache)).toBeLessThan(budget);
+
+    const result = evict(cache, themedKey("light", "live-new"), null, "light");
+
+    expect(result.evicted).toBe(overshoot);
+    expect(result.staleEntries).toBe(maxStaleEntries);
+    expect(result.overBudget).toBe(false);
+    expect(result.totalWeight).toBe(residentWeight(cache));
+    // The orphans that go are the least recently stored ones, and BOTH live
+    // documents are untouched: the ceiling never reaches a document the theme on
+    // screen can still ask for.
+    expect([...cache.keys()]).toEqual([
+      ...orphans.slice(overshoot).map(([key]) => key),
+      ...live.map(([key]) => key),
+    ]);
+  });
+
+  it("spends an orphan before a live document when the budget forces a choice", async () => {
+    const { rendererModule } = await loadRendererWithMessages();
+    const {
+      PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET: budget,
+      evictProcessedDocumentCacheEntries: evict,
+    } = requireCacheInternals(rendererModule);
+
+    // Toggling the theme and back leaves the orphaned generation sitting in the
+    // MIDDLE of insertion order — newer than some live entries — so plain
+    // least-recently-stored order reaches a working document first and leaves an
+    // entry the current theme can never ask for standing behind it. Either single
+    // eviction gets under budget, so the choice here is the preference and
+    // nothing else.
+    const liveOld = themedKey("light", "live-old");
+    const orphan = themedKey("dark", "orphan");
+    const liveNew = themedKey("light", "live-new");
+    const cache = weighedCache([
+      [liveOld, 200_000],
+      [orphan, 150_000],
+      [liveNew, 200_000],
+    ]);
+    expect(residentWeight(cache)).toBeGreaterThan(budget);
+    expect(residentWeight(cache) - 150_000).toBeLessThan(budget);
+    expect(residentWeight(cache) - 200_000).toBeLessThan(budget);
+
+    const result = evict(cache, liveNew, null, "light");
+
+    expect([...cache.keys()]).toEqual([liveOld, liveNew]);
+    expect(result.evicted).toBe(1);
+    expect(result.staleEntries).toBe(0);
+    expect(result.totalWeight).toBe(400_000);
+    expect(result.overBudget).toBe(false);
+  });
+
+  it("never evicts the incoming key, even when its generation is not the one on screen yet", async () => {
+    const { rendererModule } = await loadRendererWithMessages();
+    const {
+      PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES: maxStaleEntries,
+      evictProcessedDocumentCacheEntries: evict,
+    } = requireCacheInternals(rendererModule);
+
+    // applyLoadDocument preserves the outgoing document BEFORE it applies the
+    // incoming theme (loadDocument.ts:82 then :85-87), so on a theme-changing
+    // load the incoming key belongs to a generation this pass reads as stale —
+    // and it sits first in insertion order, which makes it the very first thing
+    // the orphan pass would take. With the ceiling scoped to orphans this is
+    // where the pin does its most load-bearing work.
+    const pinned = themedKey("dark", "incoming");
+    const overshoot = 2;
+    const entries: Array<[string, number]> = [[pinned, 10]];
+    for (let index = 0; index < maxStaleEntries + overshoot; index++) {
+      entries.push([themedKey("dark", `orphan-${index}`), 10]);
+    }
+    const justStored = themedKey("light", "just-stored");
+    entries.push([justStored, 10]);
+    const cache = weighedCache(entries);
+
+    const result = evict(cache, justStored, pinned, "light");
+
+    expect(cache.has(pinned)).toBe(true);
+    expect(cache.has(justStored)).toBe(true);
+    // The pin counts toward the ceiling, so the pass takes evictable orphans
+    // until the ceiling is met — it must never make up the difference out of the
+    // one entry the caller is about to fetch.
+    expect(result.evicted).toBe(overshoot + 1);
+    expect(result.staleEntries).toBe(maxStaleEntries);
+    expect(cache.has(themedKey("dark", "orphan-0"))).toBe(false);
+    expect(cache.has(themedKey("dark", `orphan-${maxStaleEntries + overshoot - 1}`))).toBe(true);
+  });
+
+  it("treats a key in neither producer's shape as unreachable rather than as live", async () => {
+    const { rendererModule } = await loadRendererWithMessages();
+    const {
+      PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES: maxStaleEntries,
+      evictProcessedDocumentCacheEntries: evict,
+    } = requireCacheInternals(rendererModule);
+
+    // The theme is read back out of the key, so the classification depends on a
+    // key layout owned across the C#/TypeScript boundary. If that layout ever
+    // drifts, every entry reads as unreachable and the ceiling degrades to the
+    // whole-cache cap that shipped before this change — noisy and bounded, never
+    // silently unbounded. `staleEntries` on mm-document-cache-store is the tell:
+    // staleEntries === entries with no theme switch in the session means the
+    // classification, not the session, is what changed.
+    const overshoot = 2;
+    const entries: Array<[string, number]> = [];
+    for (let index = 0; index < maxStaleEntries + overshoot; index++) {
+      entries.push([`unrecognised-key-${index}`, 10]);
+    }
+    const cache = weighedCache(entries);
+
+    const result = evict(cache, `unrecognised-key-${maxStaleEntries + overshoot - 1}`, null, "light");
+
+    expect(result.evicted).toBe(overshoot);
+    expect(result.staleEntries).toBe(maxStaleEntries);
+    expect(cache.size).toBe(maxStaleEntries);
   });
 
   it("passes the incoming cache key to the cache owner as non-evictable", () => {
@@ -281,23 +454,24 @@ describe("processed-document cache weight budget", () => {
     expect(detail.overBudget).toBe(false);
   });
 
-  it("serves the incoming document from cache on the load path that preserves before it looks up", async () => {
+  it("serves a revisit from cache after cycling more one-theme documents than the ceiling counted", async () => {
     const { load, messages, rendererModule } = await loadRendererWithMessages();
-    const { PROCESSED_DOCUMENT_CACHE_MAX_ENTRIES: maxEntries } = requireCacheInternals(rendererModule);
+    const { PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES: maxStaleEntries } = requireCacheInternals(rendererModule);
 
-    // One more document than the ceiling admits, cycling 1..N+1 and back to 1.
-    // Returning to document 1 stores document N+1, which pushes the cache one
-    // over the ceiling and makes document 1 — the least recently stored — the
-    // eviction target of the very pass that runs immediately before the lookup
-    // for document 1. Without the pin the lookup misses and the whole cache
-    // delivers 0%, not (N/N+1)%.
-    const documents = Array.from({ length: maxEntries + 1 }, (_unused, index) => ({
+    // The operator's measured session in miniature: TWO more documents than the
+    // ceiling, all in one theme, cycled once and then revisited. Before the
+    // ceiling was scoped to orphans, document 0 was evicted during the cycle —
+    // the pin only protects the ONE key the current load is about to fetch, not
+    // the one evicted two loads earlier — and this revisit rebuilt it. Every
+    // document here weighs a handful of elements, so the weight budget is nowhere
+    // near binding and only the count could have evicted anything.
+    const documents = Array.from({ length: maxStaleEntries + 2 }, (_unused, index) => ({
       html: `<h1 id='d${index}'>Doc ${index}</h1><p>body of document ${index}</p>`,
       name: `doc${index}.md`,
     }));
     const [firstDocument] = documents;
     if (firstDocument === undefined) {
-      throw new Error("the entry ceiling must admit at least one document");
+      throw new Error("the cycled document set must not be empty");
     }
 
     for (const [index, document_] of documents.entries()) {
@@ -321,8 +495,9 @@ describe("processed-document cache weight budget", () => {
     expect(stores.length).toBe(documents.length);
 
     const lastStore = requireDetail(stores, stores.length - 1);
-    expect(lastStore.entries).toBe(maxEntries);
-    expect(lastStore.evicted).toBe(1);
+    expect(lastStore.entries).toBe(documents.length);
+    expect(lastStore.evicted).toBe(0);
+    expect(lastStore.staleEntries).toBe(0);
     expect(lastStore.overBudget).toBe(false);
 
     expect(perfMarkDetails(messages, "mm-load-document-cache-hit").length).toBe(1);
