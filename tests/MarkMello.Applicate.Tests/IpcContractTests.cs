@@ -609,6 +609,59 @@ public sealed class IpcContractTests
             });
     }
 
+    // A missing deliverer must not count as a delivery.
+    //
+    // Decompiled from the installed Avalonia.Controls.WebView 12.0.1:
+    // WebView2BaseAdapter.InvokeScript returns Task.FromResult<string>(null) --
+    // ALREADY COMPLETED and NOT faulted -- when TryGetWebView2() is null, while
+    // the native post fails on the same predicate (CoreWebView2 == IntPtr.Zero).
+    // The supervisor therefore saw "no exception" and treated a message that was
+    // never delivered as delivered, leaving the capture pending forever.
+    [Fact]
+    public void CaptureDeliveryWithNoRendererFailsInsteadOfCountingAsDelivered()
+    {
+        var observedDeliveries = new List<Exception?>();
+        RunOnView(
+            new ApplicateFullRenderDeliveryHooks(
+                Serialize: message => JsonSerializer.Serialize(message),
+                TryPostNative: _ => false,
+                InvokeRaw: _ => Task.FromResult<string?>(null),
+                DeliveryObserved: observedDeliveries.Add),
+            view =>
+            {
+                var capture = InvokeCaptureRenderedHtml(view, CancellationToken.None);
+
+                // The supervisor is fire-and-forget. Its finally releases the
+                // supervision map on EVERY path, before and after the fix, so
+                // this is a stable settle point rather than a race.
+                Assert.True(SpinWait.SpinUntil(
+                    () => GetInternalIntProperty(
+                        view,
+                        "RenderedHtmlCaptureDeliverySupervisorCountForTesting") == 0,
+                    TimeSpan.FromSeconds(2)),
+                    "Capture delivery supervisor never released.");
+
+                // RED before the fix: nothing completed the request. Asserted as a
+                // state check, NOT by awaiting -- awaiting a never-completed
+                // request would hang the suite instead of failing it.
+                Assert.True(
+                    capture.IsCompleted,
+                    "Capture was left pending: a missing deliverer was counted as a delivery.");
+
+                // RED before the fix: a null result invoked the observed-delivery
+                // callback, i.e. reported the undelivered message as delivered.
+                Assert.Empty(observedDeliveries);
+
+                AssertRenderedHtmlCaptureResult(
+                    capture,
+                    "CaptureFailed",
+                    null,
+                    "HTMLX-CAPTURE-DELIVERY",
+                    "HTMLX-CAPTURE-DELIVERY:no-renderer");
+                AssertCaptureOwnersReleased(view);
+            });
+    }
+
     [Fact]
     public void HostPatchBuildersStampPositiveRenderIdsAndPreserveLegacyShapes()
     {
@@ -933,7 +986,7 @@ public sealed class IpcContractTests
                 {
                     rawPendingCounts.Add(rawView!.PendingFullRenderRequestCountForTesting);
                     rawSupervisorCounts.Add(rawView.FullRenderDeliverySupervisorCountForTesting);
-                    return Task.FromException(new InvalidOperationException("raw failed"));
+                    return Task.FromException<string?>(new InvalidOperationException("raw failed"));
                 },
                 DeliveryObserved: observedFaults.Add),
             view =>
@@ -956,7 +1009,7 @@ public sealed class IpcContractTests
     [Fact]
     public void ExportDeliveryDisposalDetachesNeverSettlingFallback()
     {
-        var fallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fallback = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         RunOnView(
             new ApplicateFullRenderDeliveryHooks(
                 Serialize: message => JsonSerializer.Serialize(message),
@@ -979,6 +1032,120 @@ public sealed class IpcContractTests
             });
     }
 
+    // Same defect as CaptureDeliveryWithNoRendererFailsInsteadOfCountingAsDelivered,
+    // on the export barrier. This is the state the export hang was filed against:
+    // native post false + raw leg completing with null and no exception.
+    [Fact]
+    public void ExportDeliveryWithNoRendererFailsInsteadOfCountingAsDelivered()
+    {
+        var observedDeliveries = new List<Exception?>();
+        RunOnView(
+            new ApplicateFullRenderDeliveryHooks(
+                Serialize: message => JsonSerializer.Serialize(message),
+                TryPostNative: _ => false,
+                InvokeRaw: _ => Task.FromResult<string?>(null),
+                DeliveryObserved: observedDeliveries.Add),
+            view =>
+            {
+                var request = InvokePrepareForExport(view, CancellationToken.None);
+
+                Assert.True(SpinWait.SpinUntil(
+                    () => view.FullRenderDeliverySupervisorCountForTesting == 0,
+                    TimeSpan.FromSeconds(2)),
+                    "Export delivery supervisor never released.");
+
+                // RED before the fix: request left pending -- the silent export hang.
+                // State check, not an await: awaiting would hang the suite.
+                Assert.True(
+                    request.IsCompleted,
+                    "Request was left pending: a missing deliverer was counted as a delivery.");
+
+                // RED before the fix: reported as delivered.
+                Assert.Empty(observedDeliveries);
+
+                AssertFullRenderResult(
+                    request,
+                    "RendererFailed",
+                    0,
+                    "prepare-for-export delivery failed:no-renderer");
+                Assert.Equal(0, view.PendingFullRenderRequestCountForTesting);
+            });
+    }
+
+    // The discrimination guard for the fix above: "no deliverer" is the null
+    // REFERENCE only. Per the WebView2 contract, a script with no return value
+    // resolves to the JSON `null` VALUE -- the four-character string "null" --
+    // so that is a genuine delivery and must still be reported as one, with the
+    // request left open for the renderer's own terminal.
+    // Falsifies a naive fix that tests the string instead of the reference.
+    [Fact]
+    public void DeliveryResolvingToJsonNullStringStillCountsAsDeliveredOnBothSites()
+    {
+        var exportDeliveries = new List<Exception?>();
+        RunOnView(
+            new ApplicateFullRenderDeliveryHooks(
+                Serialize: message => JsonSerializer.Serialize(message),
+                TryPostNative: _ => false,
+                InvokeRaw: _ => Task.FromResult<string?>("null"),
+                DeliveryObserved: exportDeliveries.Add),
+            view =>
+            {
+                var request = InvokePrepareForExport(view, CancellationToken.None);
+                Assert.True(SpinWait.SpinUntil(
+                    () => view.FullRenderDeliverySupervisorCountForTesting == 0,
+                    TimeSpan.FromSeconds(2)),
+                    "Export delivery supervisor never released.");
+
+                Assert.Single(exportDeliveries, fault => fault is null);
+                Assert.False(
+                    request.IsCompleted,
+                    "A delivered barrier message must leave the request open for the renderer.");
+                Assert.Equal(1, view.PendingFullRenderRequestCountForTesting);
+
+                var requestId = Assert.Single(PendingFullRenderRequestIds(view));
+                CompleteFullRenderRequestFromRenderer(view, requestId, succeeded: true);
+                AssertFullRenderResult(request, "Completed", 0, null);
+            });
+
+        var captureDeliveries = new List<Exception?>();
+        RunOnView(
+            new ApplicateFullRenderDeliveryHooks(
+                Serialize: message => JsonSerializer.Serialize(message),
+                TryPostNative: _ => false,
+                InvokeRaw: _ => Task.FromResult<string?>("null"),
+                DeliveryObserved: captureDeliveries.Add),
+            view =>
+            {
+                var capture = InvokeCaptureRenderedHtml(view, CancellationToken.None);
+                Assert.True(SpinWait.SpinUntil(
+                    () => GetInternalIntProperty(
+                        view,
+                        "RenderedHtmlCaptureDeliverySupervisorCountForTesting") == 0,
+                    TimeSpan.FromSeconds(2)),
+                    "Capture delivery supervisor never released.");
+
+                Assert.Single(captureDeliveries, fault => fault is null);
+                Assert.False(
+                    capture.IsCompleted,
+                    "A delivered capture message must leave the request open for the renderer.");
+
+                var requestId = Assert.Single(PendingRenderedHtmlCaptureRequestIds(view));
+                view.HandleWebMessageBody(JsonSerializer.Serialize(new
+                {
+                    type = "rendered-html-captured",
+                    requestId,
+                    html = "<!DOCTYPE html>\n<html>ok</html>",
+                }));
+                AssertRenderedHtmlCaptureResult(
+                    capture,
+                    "Success",
+                    "<!DOCTYPE html>\n<html>ok</html>",
+                    null,
+                    null);
+                AssertCaptureOwnersReleased(view);
+            });
+    }
+
     [Theory]
     [InlineData("cancellation", "Cancelled", null)]
     [InlineData("allowed-navigation", "RendererFailed", "renderer navigation started")]
@@ -990,7 +1157,7 @@ public sealed class IpcContractTests
         string expectedStatus,
         string? expectedReason)
     {
-        var fallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fallback = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancellation = new CancellationTokenSource();
         RunOnView(
             new ApplicateFullRenderDeliveryHooks(

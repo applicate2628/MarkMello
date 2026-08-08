@@ -60,10 +60,17 @@ internal readonly record struct ApplicateRenderedHtmlCaptureResult(
     string? FailureId = null,
     string? Reason = null);
 
+// InvokeRaw mirrors NativeWebView.InvokeScript's own Task<string?>, and the
+// result is load-bearing rather than decorative: a null RESULT is the installed
+// Avalonia.Controls.WebView 12.0.1 adapter's signal that it had no browser
+// object to deliver to (WebView2BaseAdapter.InvokeScript returns
+// Task.FromResult<string>(null) -- already completed, NOT faulted -- when
+// TryGetWebView2() is null). Typing this as a bare Task erased that signal and
+// made "there was no deliverer" indistinguishable from "delivered".
 internal sealed record ApplicateFullRenderDeliveryHooks(
     Func<object, string> Serialize,
     Func<string, bool> TryPostNative,
-    Func<string, Task> InvokeRaw,
+    Func<string, Task<string?>> InvokeRaw,
     Action<Exception?>? DeliveryObserved = null);
 
 internal enum ApplicateWebViewUserDataFolderOutcome
@@ -295,7 +302,7 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
         TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Func<object, string> _serializeFullRenderMessage;
     private readonly Func<string, bool> _tryPostFullRenderMessageNative;
-    private readonly Func<string, Task> _invokeFullRenderMessageRaw;
+    private readonly Func<string, Task<string?>> _invokeFullRenderMessageRaw;
     private readonly Action<Exception?>? _fullRenderDeliveryObserved;
 
     static ApplicateWebMarkdownDocumentView()
@@ -3321,8 +3328,28 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
                 _fullRenderDisposalCompletion.Task).ConfigureAwait(false);
             if (ReferenceEquals(completed, rawDelivery))
             {
-                await rawDelivery.ConfigureAwait(false);
-                _fullRenderDeliveryObserved?.Invoke(null);
+                // A null RESULT means the adapter had no browser object to
+                // deliver to; the message was never posted, so the renderer will
+                // never send a terminal and nothing else would ever complete this
+                // request -- a silent export hang. Fail it here instead.
+                //
+                // This does NOT swallow a success: per the WebView2 contract a
+                // delivered script always resolves to a JSON string, at minimum
+                // the four-character "null" literal for a script with no return
+                // value, which is a non-null reference. Only the no-deliverer
+                // branch produces a null reference.
+                if (await rawDelivery.ConfigureAwait(false) is null)
+                {
+                    CompleteFullRenderRequest(
+                        requestId,
+                        new ApplicateFullRenderResult(
+                            ApplicateFullRenderStatus.RendererFailed,
+                            Reason: "prepare-for-export delivery failed:no-renderer"));
+                }
+                else
+                {
+                    _fullRenderDeliveryObserved?.Invoke(null);
+                }
             }
         }
         catch (Exception ex)
@@ -3567,8 +3594,21 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
                 _fullRenderDisposalCompletion.Task).ConfigureAwait(false);
             if (ReferenceEquals(completed, rawDelivery))
             {
-                await rawDelivery.ConfigureAwait(false);
-                _fullRenderDeliveryObserved?.Invoke(null);
+                // Identical no-deliverer discrimination to
+                // SuperviseFullRenderDeliveryAsync; see the rationale there.
+                if (await rawDelivery.ConfigureAwait(false) is null)
+                {
+                    CompleteRenderedHtmlCaptureRequest(
+                        requestId,
+                        new ApplicateRenderedHtmlCaptureResult(
+                            ExportStatus.CaptureFailed,
+                            FailureId: "HTMLX-CAPTURE-DELIVERY",
+                            Reason: "HTMLX-CAPTURE-DELIVERY:no-renderer"));
+                }
+                else
+                {
+                    _fullRenderDeliveryObserved?.Invoke(null);
+                }
             }
         }
         catch (Exception ex)
