@@ -124,10 +124,21 @@ describe("processed-document cache weight budget", () => {
     } = requireCacheInternals(rendererModule);
 
     // The sizing decision itself, pinned. 500 000 holds the operator's whole
-    // measured 7-document session (489 548 on the minimap host) and stays under
-    // the ceiling rule `<= 4 x heaviest document` (4 x 242 538 = 970 152). The
-    // budget is the memory guarantee and this change does not move it.
-    expect(budget).toBe(500_000);
+    // RAISED to 970 000 on 2026-08-08, on the operator's decision, from a
+    // measurement. The pin stays because the budget IS the memory guarantee and a
+    // silent change to it must fail here — but note what this number is and is
+    // not. It is NOT justified by the `<= 4 x heaviest document` ceiling this
+    // comment used to cite: that ceiling is a self-authored derivation in
+    // renderer.ts, not a rule from anywhere, and the operator's question about it
+    // is what forced the measurement.
+    //
+    // What IS established is the cost. On his 14-document session, whole process
+    // tree, after resident memory reached its plateau: 500 000 gave 12 evictions
+    // and 3 hits per run at 1 430 MB; 970 000 gives 0 evictions and 14 hits at
+    // 1 592 MB. The raise costs ~150-250 MB and buys the whole session resident.
+    // 700 000 was measured and rejected — it still evicted every run, because his
+    // session weight swings by over 100 000 between runs.
+    expect(budget).toBe(970_000);
     // Carried over unchanged from the whole-cache cap it replaces, so the ceiling
     // can only be more permissive than what shipped — never less.
     expect(maxStaleEntries).toBe(12);
@@ -136,19 +147,32 @@ describe("processed-document cache weight budget", () => {
     // meaningful, over budget on purpose so several entries have to go. Every
     // entry belongs to the theme on screen, so this is the budget acting alone,
     // exactly as it did before the ceiling was scoped to orphans.
+    // DERIVED FROM THE BUDGET rather than written as absolutes. These were once
+    // real measured document weights against a budget of 500 000; raising the
+    // budget to 970 000 left the fixture under budget, so nothing was evicted and
+    // the test stopped exercising eviction at all. The fractions preserve the
+    // shape at any budget: the set overshoots, dropping the two oldest is the
+    // LEAST that gets under, and the third must therefore survive.
+    const wA = Math.round(budget * 0.18);
+    const wB = Math.round(budget * 0.26);
+    const wC = Math.round(budget * 0.14);
+    const wD = Math.round(budget * 0.37);
+    const wE = Math.round(budget * 0.485);
     const cache = weighedCache([
-      [themedKey("light", "a"), 90_000],
-      [themedKey("light", "b"), 130_000],
-      [themedKey("light", "c"), 70_000],
-      [themedKey("light", "d"), 185_160],
-      [themedKey("light", "e"), 242_538],
+      [themedKey("light", "a"), wA],
+      [themedKey("light", "b"), wB],
+      [themedKey("light", "c"), wC],
+      [themedKey("light", "d"), wD],
+      [themedKey("light", "e"), wE],
     ]);
-    expect(residentWeight(cache)).toBe(717_698);
+    // Over budget, and one eviction is not enough — both pinned so a fraction
+    // change that quietly removes the pressure fails here rather than passing.
+    expect(residentWeight(cache)).toBeGreaterThan(budget);
+    expect(residentWeight(cache) - wA).toBeGreaterThan(budget);
+    expect(residentWeight(cache) - wA - wB).toBeLessThan(budget);
 
     const result = evict(cache, themedKey("light", "e"), null, "light");
 
-    // Dropping "a" (90 000) then "b" (130 000) is the least that gets under
-    // 500 000; "c" must therefore survive.
     expect([...cache.keys()]).toEqual([
       themedKey("light", "c"),
       themedKey("light", "d"),
@@ -157,7 +181,7 @@ describe("processed-document cache weight budget", () => {
     expect(result.evicted).toBe(2);
     // The accounting is maintained incrementally across the evictions rather
     // than re-summed, so this is the assertion that catches a bad decrement.
-    expect(result.totalWeight).toBe(497_698);
+    expect(result.totalWeight).toBe(wC + wD + wE);
     expect(result.totalWeight).toBe(residentWeight(cache));
     expect(result.overBudget).toBe(false);
     expect(result.staleEntries).toBe(0);
@@ -308,24 +332,32 @@ describe("processed-document cache weight budget", () => {
     // entry the current theme can never ask for standing behind it. Either single
     // eviction gets under budget, so the choice here is the preference and
     // nothing else.
+    // Weights are DERIVED FROM THE BUDGET, not written as absolutes. They used to
+    // be 200 000 / 150 000 / 200 000 against a budget of 500 000, and raising the
+    // budget to 970 000 silently stopped them exceeding it — the fixture kept
+    // passing while no longer forcing the choice it exists to test. Deriving them
+    // keeps the SHAPE (total overshoots; either single eviction gets under) true
+    // at any budget, so the next budget change cannot hollow this test out.
+    const liveWeight = Math.round(budget * 0.4);
+    const orphanWeight = Math.round(budget * 0.3);
     const liveOld = themedKey("light", "live-old");
     const orphan = themedKey("dark", "orphan");
     const liveNew = themedKey("light", "live-new");
     const cache = weighedCache([
-      [liveOld, 200_000],
-      [orphan, 150_000],
-      [liveNew, 200_000],
+      [liveOld, liveWeight],
+      [orphan, orphanWeight],
+      [liveNew, liveWeight],
     ]);
     expect(residentWeight(cache)).toBeGreaterThan(budget);
-    expect(residentWeight(cache) - 150_000).toBeLessThan(budget);
-    expect(residentWeight(cache) - 200_000).toBeLessThan(budget);
+    expect(residentWeight(cache) - orphanWeight).toBeLessThan(budget);
+    expect(residentWeight(cache) - liveWeight).toBeLessThan(budget);
 
     const result = evict(cache, liveNew, null, "light");
 
     expect([...cache.keys()]).toEqual([liveOld, liveNew]);
     expect(result.evicted).toBe(1);
     expect(result.staleEntries).toBe(0);
-    expect(result.totalWeight).toBe(400_000);
+    expect(result.totalWeight).toBe(liveWeight * 2);
     expect(result.overBudget).toBe(false);
   });
 

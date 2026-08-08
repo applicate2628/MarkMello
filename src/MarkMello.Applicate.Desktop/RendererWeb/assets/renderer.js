@@ -2088,7 +2088,7 @@
   var liveDocumentBlockElements = [];
   var liveDocumentBlockElementIndex = createBlockElementIndex([]);
   var liveDocumentBlockElementsStale = true;
-  var PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET = 5e5;
+  var PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET = 97e4;
   var PROCESSED_DOCUMENT_CACHE_MAX_STALE_ENTRIES = 12;
   function cloneHeadingPayload(heading) {
     return {

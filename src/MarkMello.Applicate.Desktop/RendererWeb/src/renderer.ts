@@ -299,7 +299,43 @@ let liveDocumentBlockElementsStale = true;
 // minimap host doubles (weight = elementCount x 2), the second host x 1. The same
 // number therefore buys half as many documents on the minimap host, and is sized
 // for that host.
-const PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET = 500_000;
+//
+// RAISED 500_000 -> 970_000 on 2026-08-08, on the operator's decision, from a
+// measurement rather than from the reasoning above. What forced the measurement
+// was his question about that reasoning: "что за документированное правило
+// максимума? чьё оно?" -- and the honest answer is that the `<= 4 x heaviest`
+// ceiling cited above is a SELF-AUTHORED DERIVATION in this same comment, not a
+// rule from anywhere. Neither 500_000 nor 970_000 is justified as a NUMBER. What
+// is now established is what each COSTS.
+//
+// Measured on his own 14-document session, whole process tree, after resident
+// memory reached its plateau (it falls ~1 GB during the first ~20 s of idle, so
+// an earlier pass that sampled at 8 s produced a spread that was entirely an
+// artefact of WHEN it looked):
+//
+//   budget      evictions/run   hits/run   resident
+//   1 (off)          26             0       1 235 MB
+//   500_000          12             3       1 430 MB
+//   700_000           4            10       1 527 MB
+//   970_000           0            14       1 592 MB
+//
+// So the raise costs ~150-250 MB (paired differences +162/+116/+213, sign agreed
+// 3 of 3) and buys the whole session resident. The curve is NOT flat -- it is
+// gentle and monotonic at roughly 0.5 KB per weight unit, i.e. ~1 KB per
+// retained DOM element -- so this is a real price, knowingly paid.
+//
+// 700_000 was measured and REJECTED: it still evicted on every run. His session
+// weighs 660 856-774 304 (median 692 590 over 20 runs) and that figure MOVES BY
+// OVER 100 000 BETWEEN RUNS, because an entry's weight depends on how much had
+// rendered at the moment the tab was switched away. Session weight is therefore
+// not a stable property of the documents, and a budget sized to its median does
+// not hold it.
+//
+// UNRESOLVED, deliberately: behaviour under memory pressure is unmeasured -- the
+// machine had ~48 GB free throughout. Bytes-per-weight is a loose relation
+// (R^2 0.64-0.70), not a constant, because weight counts elements while bytes
+// depend on element type.
+const PROCESSED_DOCUMENT_CACHE_WEIGHT_BUDGET = 970_000;
 // The budget alone cannot bound entry COUNT. The cache key embeds the theme
 // (createProcessedDocumentCacheKey), so every theme switch orphans a whole
 // generation of entries; cheap ones would accumulate under budget forever in an
