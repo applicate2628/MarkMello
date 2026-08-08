@@ -8,6 +8,7 @@ using Avalonia.Threading;
 using CSharpMath.Avalonia;
 using MarkMello.Applicate.Desktop;
 using MarkMello.Applicate.Desktop.Views;
+using MarkMello.Applicate.Tests.Fakes;
 using MarkMello.Presentation.ViewModels;
 using Xunit;
 
@@ -677,6 +678,204 @@ public sealed class ApplicateViewerViewTests
 
             Assert.Equal(123, ApplicateModeTransactionContext.GetTransactionGeneration(child));
         }, CancellationToken.None);
+    }
+
+    // ---- Width-drag commit policy -------------------------------------------------
+    // bugs/2026-08-08-a-width-drag-overwrites-the-configured-content-width-with-its-
+    // clamped-value.md. ClampManualContentWidth had no covering tests at all, so
+    // these two cases are the whole guard: the first pins that a viewport-imposed
+    // width is NOT written over a larger stated preference, the second pins that a
+    // width the viewport CAN honour still persists exactly as before.
+
+    private const double WidthDragHostWidth = 900;
+    private const double WidthDragHostHeight = 600;
+
+    [Fact]
+    public async Task WidthDragDoesNotLowerAConfiguredWidthTheViewportCannotHonour()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 4000;
+            var (view, viewModel, availableContentWidth) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                // Precondition, not decoration: if the harness viewport were wide
+                // enough to honour the configured width there would be no clamp,
+                // and the assertion below would pass for the wrong reason.
+                Assert.True(
+                    availableContentWidth < ConfiguredContentWidth,
+                    $"The harness viewport must be too narrow for {ConfiguredContentWidth} "
+                    + $"(available={availableContentWidth}), or the clamp never engages.");
+
+                // A one-pixel pull. The column cannot move — it is already pinned at
+                // the clamp ceiling — so the viewport, not the user, decides the
+                // outcome.
+                RaiseWidthDrag(view, deltaX: -1);
+
+                Assert.Equal(ConfiguredContentWidth, viewModel.ContentWidthSetting);
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task WidthDragPersistsAWidthTheViewportCanHonour()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 700;
+            const double DeltaX = -40;
+            const double ExpectedContentWidth = ConfiguredContentWidth + (DeltaX * 2);
+            var (view, viewModel, availableContentWidth) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                Assert.True(
+                    availableContentWidth > ConfiguredContentWidth,
+                    $"The harness viewport must be able to honour {ConfiguredContentWidth} "
+                    + $"(available={availableContentWidth}), or this is not the honoured case.");
+                Assert.True(
+                    ExpectedContentWidth > ApplicateViewerView.MinManualContentWidth,
+                    "The dragged width must stay above the resizer floor, or the floor decides instead.");
+
+                RaiseWidthDrag(view, deltaX: DeltaX);
+
+                Assert.Equal(ExpectedContentWidth, viewModel.ContentWidthSetting);
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task SuppressedWidthDragLeavesTheConfiguredWidthLiveForAWiderViewport()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 4000;
+            const double WideHostWidth = 5000;
+            const double DeltaX = -50;
+            const double ExpectedContentWidth = ConfiguredContentWidth + (DeltaX * 2);
+            var (view, viewModel, availableContentWidth) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                Assert.True(
+                    availableContentWidth < ConfiguredContentWidth,
+                    "The first viewport must clamp, or the first drag is not the suppressed case.");
+
+                RaiseWidthDrag(view, deltaX: -1);
+                Assert.Equal(ConfiguredContentWidth, viewModel.ContentWidthSetting);
+
+                // The window is widened past the configured width. The suppressed
+                // drag must not have stranded the live column at the old clamp
+                // ceiling: the next gesture has to start from the configured width
+                // the setting still states, not from the width the narrow viewport
+                // imposed.
+                view.Measure(new Size(WideHostWidth, WidthDragHostHeight));
+                view.Arrange(new Rect(0, 0, WideHostWidth, WidthDragHostHeight));
+                Assert.True(
+                    ApplicateViewerView.CalculateAvailableContentWidth(
+                        view.Bounds.Width,
+                        resizeReservedWidth: 0,
+                        ReadingLayoutMetrics.DocumentHorizontalPadding,
+                        useWebRenderer: true) >= ConfiguredContentWidth,
+                    "The widened viewport must be able to honour the configured width.");
+
+                RaiseWidthDrag(view, deltaX: DeltaX);
+
+                Assert.Equal(ExpectedContentWidth, viewModel.ContentWidthSetting);
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    // Nothing was truncated -- the user chose this width, it persists.
+    [InlineData(620, 620, 700, true)]
+    [InlineData(620, 620, 500, true)]
+    // Ceiling truncated the request and the write would LOWER a larger stated
+    // preference: suppressed. This is the defect.
+    [InlineData(3990, 724, 4000, false)]
+    [InlineData(725, 724, 4000, false)]
+    // Ceiling truncated the request but the write RAISES the stored width:
+    // nothing stated is lost, so it still persists (only-forward).
+    [InlineData(3990, 724, 500, true)]
+    [InlineData(3990, 724, 724, true)]
+    // Floor truncated the request: the column really is at the floor, the user
+    // pulled it there, and it persists exactly as it did before the guard.
+    [InlineData(100, 320, 4000, true)]
+    // Non-finite request or outcome falls to the fail-closed side.
+    [InlineData(double.NaN, 724, 4000, false)]
+    [InlineData(3990, double.NaN, 4000, false)]
+    public void ShouldPersistWidthDragSeparatesAChosenWidthFromAnImposedOne(
+        double requestedContentWidth,
+        double appliedContentWidth,
+        double persistedContentWidth,
+        bool expectedPersist)
+    {
+        Assert.Equal(
+            expectedPersist,
+            ApplicateViewerView.ShouldPersistWidthDrag(
+                requestedContentWidth,
+                appliedContentWidth,
+                persistedContentWidth));
+    }
+
+    /// <summary>
+    /// Builds a viewer bound to a real view model and laid out at a fixed size.
+    /// No Window and no shared host: the drag-commit path reads only the view's
+    /// own <c>Bounds</c> (through ClampManualContentWidth) and the view model, so
+    /// an explicit Measure/Arrange gives a deterministic viewport without
+    /// depending on a theme being present to template a Window.
+    /// </summary>
+    private static (ApplicateViewerView View, MainWindowViewModel ViewModel, double AvailableContentWidth)
+        CreateWidthDragHarness(double configuredContentWidth)
+    {
+        var viewModel = MinimalMainWindowViewModelFactory.Create();
+        viewModel.ContentWidthSetting = configuredContentWidth;
+        Assert.Equal(configuredContentWidth, viewModel.ContentWidthSetting);
+
+        var view = new ApplicateViewerView { DataContext = viewModel };
+        view.Measure(new Size(WidthDragHostWidth, WidthDragHostHeight));
+        view.Arrange(new Rect(0, 0, WidthDragHostWidth, WidthDragHostHeight));
+        Assert.Equal(WidthDragHostWidth, view.Bounds.Width);
+
+        // Mirrors ClampManualContentWidth's own inputs: no minimap reservation is
+        // reported without a shared host, and the view's horizontal padding comes
+        // from the same canonical metric the view model exposes.
+        var availableContentWidth = ApplicateViewerView.CalculateAvailableContentWidth(
+            view.Bounds.Width,
+            resizeReservedWidth: 0,
+            ReadingLayoutMetrics.DocumentHorizontalPadding,
+            useWebRenderer: true);
+
+        return (view, viewModel, availableContentWidth);
+    }
+
+    /// <summary>
+    /// Replays one complete renderer-driven width gesture (Start / Move / End)
+    /// through the viewer's real handler. <paramref name="deltaX"/> is cumulative
+    /// from the gesture start, exactly as the renderer reports it.
+    /// </summary>
+    private static void RaiseWidthDrag(ApplicateViewerView view, double deltaX)
+    {
+        var handler = typeof(ApplicateViewerView).GetMethod(
+            "OnHostWidthDragRequested",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        handler.Invoke(view, [null, new ApplicateWebWidthDragEventArgs(ApplicateWebWidthDragPhase.Start, 0)]);
+        handler.Invoke(view, [null, new ApplicateWebWidthDragEventArgs(ApplicateWebWidthDragPhase.Move, deltaX)]);
+        handler.Invoke(view, [null, new ApplicateWebWidthDragEventArgs(ApplicateWebWidthDragPhase.End, deltaX)]);
     }
 
     private static string ReadViewerCodeBehind()

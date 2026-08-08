@@ -71,6 +71,13 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
     private MainWindowViewModel? _viewModel;
     private bool _isDraggingWidth;
     private double _dragStartWidth;
+    // The width the CURRENT gesture asked for, before ClampManualContentWidth
+    // reduced it to what the live viewport can show. _manualContentWidth holds
+    // the outcome; this holds the request. The pair is what
+    // ShouldPersistWidthDrag needs at commit time to tell a width the user
+    // chose from a width the viewport chose for him. Drag-scoped: seeded at
+    // Start, rewritten on every Move/End.
+    private double _widthDragRequestedContentWidth;
     private double? _manualContentWidth;
     private double _lastViewModelContentWidth;
     private double _lastReadingProgress;
@@ -807,11 +814,79 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
         // to ContentWidthSetting (rounds to the step, clamps to the persistable
         // range, persists to ReadingPreferences); SyncFromViewModel then re-seeds
         // _manualContentWidth from the persisted value so the live column matches.
-        if (_viewModel is not null && _manualContentWidth is { } draggedWidth)
+        //
+        // ...unless the viewport, not the user, produced this width -- see
+        // ShouldPersistWidthDrag (bug 2026-08-08, width drag overwrites the
+        // configured content width with its clamped value).
+        if (_viewModel is null || _manualContentWidth is not { } draggedWidth)
+        {
+            return;
+        }
+
+        if (ShouldPersistWidthDrag(
+            requestedContentWidth: _widthDragRequestedContentWidth,
+            appliedContentWidth: draggedWidth,
+            persistedContentWidth: _viewModel.ContentWidthSetting))
         {
             _viewModel.ContentWidthSetting = draggedWidth;
+            return;
         }
+
+        // Suppressed: the stated preference stays on disk. Put it back as the
+        // live working value too, so widening the window re-expands to it in
+        // THIS session instead of stranding the column at the clamp ceiling
+        // until the next restart (SyncFromViewModel cannot re-seed it here --
+        // ContentWidthSetting did not change, so no PropertyChanged fires).
+        //
+        // No re-apply is needed and none is done: this branch is only reached
+        // when the ceiling truncated the request AND the persisted width is
+        // larger than the truncated result, so the result IS the ceiling and
+        // ClampManualContentWidth maps both values to it. The column is already
+        // at the width ApplyWidthDragDelta just laid out.
+        _manualContentWidth = _viewModel.ContentWidthSetting;
     }
+
+    /// <summary>
+    /// Drag-commit policy: does the width this gesture produced represent a
+    /// width the USER chose, or one the viewport chose for him?
+    /// </summary>
+    /// <param name="requestedContentWidth">
+    /// What the gesture asked for, before <c>ClampManualContentWidth</c>.
+    /// </param>
+    /// <param name="appliedContentWidth">
+    /// What the clamp allowed, i.e. the width actually laid out.
+    /// </param>
+    /// <param name="persistedContentWidth">
+    /// The stated preference currently in <c>ReadingPreferences.ContentWidth</c>.
+    /// </param>
+    /// <remarks>
+    /// The discriminator is "did the drag deliver LESS than it asked for", not
+    /// "was the clamp active". The clamp has two ends and they mean opposite
+    /// things:
+    /// <list type="bullet">
+    /// <item>Ceiling (<c>applied &lt; requested</c>): the user pulled toward or
+    /// past the edge of the viewport and the column did not follow. The result
+    /// is imposed and INVISIBLE as a choice -- committing it would silently
+    /// replace a larger stated preference the drag has no way to express.</item>
+    /// <item>Floor (<c>applied &gt; requested</c>): the user pulled past the
+    /// narrow end and the column stopped at MinManualContentWidth. That result
+    /// is visible, is as close to the request as the resizer can get, and IS the
+    /// user's choice -- it commits, exactly as before.</item>
+    /// </list>
+    /// The second conjunct keeps the change only-forward: a ceiling-limited drag
+    /// that would RAISE the stored width still commits, because nothing stated is
+    /// lost. Only a lowering write is suppressed.
+    /// <para>Written with <c>&gt;=</c> / <c>&lt;=</c> so the predicate is total
+    /// over doubles: a non-finite width falls through to "do not persist", which
+    /// is the fail-closed side -- the same choice, for the same reason, as
+    /// <see cref="HasMinimapReservationDebt"/>.</para>
+    /// </remarks>
+    internal static bool ShouldPersistWidthDrag(
+        double requestedContentWidth,
+        double appliedContentWidth,
+        double persistedContentWidth)
+        => appliedContentWidth >= requestedContentWidth
+            || persistedContentWidth <= appliedContentWidth;
 
     private void ApplyWidthDragDelta(double deltaX)
     {
@@ -824,7 +899,10 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
     }
 
     private void UpdateWidthDragManualContentWidth(double deltaX)
-        => _manualContentWidth = ClampManualContentWidth(CalculateWidthDragContentWidth(_dragStartWidth, deltaX));
+    {
+        _widthDragRequestedContentWidth = CalculateWidthDragContentWidth(_dragStartWidth, deltaX);
+        _manualContentWidth = ClampManualContentWidth(_widthDragRequestedContentWidth);
+    }
 
     private void BeginWidthDragPerf()
     {
@@ -1080,6 +1158,10 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
         {
             _isDraggingWidth = true;
             _dragStartWidth = _manualContentWidth ?? _viewModel.ContentWidthSetting;
+            // Seed the gesture's request with its own zero-delta start so the
+            // commit policy can never read a previous gesture's request. Every
+            // Move/End overwrites it through UpdateWidthDragManualContentWidth.
+            _widthDragRequestedContentWidth = _dragStartWidth;
             BeginWidthDragPerf();
             return;
         }
