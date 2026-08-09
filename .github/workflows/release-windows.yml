@@ -57,10 +57,19 @@ jobs:
       - name: Verify WebView renderer assets
         shell: pwsh
         run: |
+          # PowerShell does NOT stop on a native command's non-zero exit, and the step's
+          # result comes from the LAST command only. Without these checks the type check
+          # and the renderer tests print their failures and the step still reports success
+          # — which is exactly how a failing type check reached a published release
+          # (v0.3.32, run 31301794191: tsc emitted ##[error] lines, job concluded success).
           npm --prefix .\src\MarkMello.Applicate.Desktop install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm --prefix .\src\MarkMello.Applicate.Desktop run check:renderer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm --prefix .\src\MarkMello.Applicate.Desktop run test:renderer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm --prefix .\src\MarkMello.Applicate.Desktop run build:renderer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test domain layer
         shell: pwsh
@@ -222,8 +231,12 @@ jobs:
       - name: Build WebView renderer assets
         shell: pwsh
         run: |
+          # Same reason as the verify step above: a failed install would otherwise be
+          # invisible, and the bundle would be built against whatever was already there.
           npm --prefix .\src\MarkMello.Applicate.Desktop install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm --prefix .\src\MarkMello.Applicate.Desktop run build:renderer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Inno Setup
         shell: pwsh

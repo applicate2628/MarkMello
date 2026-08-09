@@ -214,14 +214,30 @@ describe("drag-time content pin", () => {
 
   // Every geometry is a real one. The first is the operator's own, read off the
   // 2026-08-08 CDP drag run; the rest are the regimes that break naive variants.
+  // The two referenced individually below are named, so no test indexes the array —
+  // under noUncheckedIndexedAccess an indexed read is possibly-undefined, and spreading
+  // that makes every property optional, which fails the layout input's contract.
+  const OPERATOR_GEOMETRY = {
+    minimapWidth: 136,
+    minimapHeight: 1107,
+    documentWidth: 1334.03,
+    documentHeight: 34021,
+    viewportHeight: 1235
+  };
+
+  // Projected content is shorter than the minimap window, so it never pans.
+  const FITTING_GEOMETRY = {
+    minimapWidth: 80,
+    minimapHeight: 300,
+    documentWidth: 720,
+    documentHeight: 2400,
+    viewportHeight: 600
+  };
+
   const GEOMETRIES = [
     {
       name: "operator's measured geometry (2026-08-08 drag run A)",
-      minimapWidth: 136,
-      minimapHeight: 1107,
-      documentWidth: 1334.03,
-      documentHeight: 34021,
-      viewportHeight: 1235
+      ...OPERATOR_GEOMETRY
     },
     {
       // viewportHeight*scale falls under DEFAULT_MINIMUM_THUMB_HEIGHT, so thumbTravel
@@ -239,13 +255,8 @@ describe("drag-time content pin", () => {
       viewportHeight: 60
     },
     {
-      // Projected content is shorter than the minimap window, so it never pans.
       name: "projection fits the window (overflowHeight is zero)",
-      minimapWidth: 80,
-      minimapHeight: 300,
-      documentWidth: 720,
-      documentHeight: 2400,
-      viewportHeight: 600
+      ...FITTING_GEOMETRY
     }
   ];
 
@@ -281,7 +292,7 @@ describe("drag-time content pin", () => {
     // the document has settled — and NOT equal in the window right after open, where
     // content-visibility is still estimating block heights. Measured on this corpus:
     // 37090 at grab versus 34021 once settled, with an unchanged block count.
-    const geometry = GEOMETRIES[0];
+    const geometry = OPERATOR_GEOMETRY;
     const layout = calculateMinimapViewportLayout({ ...geometry, scrollTop: 0 })!;
     const unsettledDocumentHeight = 37090;
 
@@ -306,19 +317,19 @@ describe("drag-time content pin", () => {
   });
 
   it("returns the pan range the drag needs, and it is zero when nothing pans", () => {
-    const pans = calculateMinimapViewportLayout({ ...GEOMETRIES[0], scrollTop: 0 })!;
+    const pans = calculateMinimapViewportLayout({ ...OPERATOR_GEOMETRY, scrollTop: 0 })!;
     expect(pans.overflowHeight).toBeCloseTo(
-      GEOMETRIES[0].documentHeight * pans.scale - GEOMETRIES[0].minimapHeight, 9);
+      OPERATOR_GEOMETRY.documentHeight * pans.scale - OPERATOR_GEOMETRY.minimapHeight, 9);
     expect(pans.overflowHeight).toBeGreaterThan(0);
 
     // Fully scrolled, the content sits at exactly -overflowHeight.
     const atBottom = calculateMinimapViewportLayout({
-      ...GEOMETRIES[0],
-      scrollTop: GEOMETRIES[0].documentHeight - GEOMETRIES[0].viewportHeight
+      ...OPERATOR_GEOMETRY,
+      scrollTop: OPERATOR_GEOMETRY.documentHeight - OPERATOR_GEOMETRY.viewportHeight
     })!;
     expect(atBottom.contentTranslateY).toBeCloseTo(-pans.overflowHeight, 9);
 
-    const fits = calculateMinimapViewportLayout({ ...GEOMETRIES[2], scrollTop: 0 })!;
+    const fits = calculateMinimapViewportLayout({ ...FITTING_GEOMETRY, scrollTop: 0 })!;
     expect(fits.overflowHeight).toBe(0);
   });
 });
