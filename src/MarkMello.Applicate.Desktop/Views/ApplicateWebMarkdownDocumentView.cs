@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -9,9 +9,11 @@ using System.Threading;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Layout;
 using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Styling;
+using Avalonia.VisualTree;
 using MarkMello.Application.Abstractions;
 using MarkMello.Applicate.Desktop.Diagnostics;
 using MarkMello.Applicate.Desktop.Rendering;
@@ -851,6 +853,12 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
     {
         base.OnAttachedToVisualTree(e);
 
+        // Bind the declared-geometry source to whichever slot this view was
+        // just parented into. A shared-host reparent detaches and re-attaches,
+        // so the binding follows the view across consumers without either
+        // consumer knowing about it.
+        AttachDeclaredGeometryListeners();
+
         // The WebView2 child HWND occludes any Avalonia overlay that draws in
         // its rectangle (Windows airspace). The upstream "Unsaved changes"
         // modal lives in BodyPanel as a sibling overlay and would otherwise
@@ -877,6 +885,8 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        DetachDeclaredGeometryListeners();
+
         if (_mainWindowViewModel is not null)
         {
             _mainWindowViewModel.PropertyChanged -= OnMainWindowViewModelPropertyChanged;
@@ -1224,8 +1234,7 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
         }
 
         var scaling = TopLevel.GetTopLevel(_webView)?.RenderScaling ?? 1.0;
-        var width = SysMath.Max(1, (int)SysMath.Round(bounds.Width * scaling, MidpointRounding.AwayFromZero));
-        var height = SysMath.Max(1, (int)SysMath.Round(bounds.Height * scaling, MidpointRounding.AwayFromZero));
+        var (width, height) = ToNativeViewportPixels(bounds.Size, scaling);
         var flags = NativeMethods.SwpNoMove
             | NativeMethods.SwpNoZOrder
             | NativeMethods.SwpNoActivate
@@ -1243,6 +1252,285 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
         _ = NativeMethods.GetWindowRect(handle, out var rect);
         ApplicateTrace.ModeToggle(
             $"SyncNativeWebViewWindowSize ok={ok} dips={bounds.Width:F1}x{bounds.Height:F1} scale={scaling:F2} px={width}x{height} parent=0x{parent.ToInt64():X} rect={rect.Left},{rect.Top},{rect.Right},{rect.Bottom}");
+    }
+
+    /// <summary>
+    /// Single owner of the dips -> native-pixel conversion for the WebView
+    /// viewport. Both the arranged-bounds path
+    /// (<see cref="SyncNativeWebViewWindowSize"/>) and the declared-geometry
+    /// path (<see cref="ApplyDeclaredNativeViewportGeometry"/>) round the same
+    /// way, so a declaration made while the slot is invisible and the sync made
+    /// after it is arranged cannot disagree by a rounding step.
+    /// </summary>
+    private static (int Width, int Height) ToNativeViewportPixels(Size dips, double scaling)
+        => (SysMath.Max(1, (int)SysMath.Round(dips.Width * scaling, MidpointRounding.AwayFromZero)),
+            SysMath.Max(1, (int)SysMath.Round(dips.Height * scaling, MidpointRounding.AwayFromZero)));
+
+    // ── Declared target viewport geometry (decision 2026-08-10, component C2) ──
+    //
+    // The host used to open WebView2 having never set its geometry for the
+    // document build. The consumer slot is IsVisible=false for the whole build
+    // (ApplicateAirspaceCompositor.OnAttachCompleted / OnRenderStarting), and
+    // Avalonia does not arrange an invisible subtree — decompiled
+    // Avalonia.Controls 12.1.0 NativeControlHost.TryUpdateNativeControlPosition
+    // reads `IsEffectivelyVisible && bounds.HasValue ? ShowInBounds : HideWithSize`.
+    // So _webView.Bounds is unavailable exactly during the period it is needed,
+    // Chromium composited the entire document at the 1024x768 warm-up size, and
+    // the frame the user saw first was that stale surface — at least 55 ms older
+    // than its own presentation
+    // (work-items/bugs/2026-08-09-startup-presents-a-stale-composited-frame.md).
+    //
+    // The fix declares the geometry the slot WILL be arranged at and carries it
+    // to Chromium for the whole build, so the build geometry equals the reveal
+    // geometry and the stale frame differs from the new one by margins rather
+    // than by line wrapping.
+    //
+    // Source of truth is the slot's CONTAINER minus the slot's own Margin. The
+    // container keeps arranging while the slot is invisible (it carries an
+    // explicit Width and stretches vertically, so neither axis depends on the
+    // invisible child's zero DesiredSize) — measured 2026-08-10: container
+    // 1177.6 x 1126.4 against the arranged wrapper's 1165.6 x 1126.4, height
+    // exact and width differing by exactly the slot's 12.0 dip scrollbar gutter
+    // (ApplicateDocumentLayout.GetWebSlotScrollBarGutter). Reading the container
+    // raw would size the viewport 12 dips too wide on every reveal.
+    //
+    // It FOLLOWS that container rather than sampling it once: whether the TOC
+    // opens inside the invisible window is a race, and the container was
+    // observed re-arranging 1658.4 -> 1177.6 with the slot still invisible. A
+    // one-shot read at commit is not equivalent to continuous declaration.
+    // Event-driven throughout — no timers.
+    private Visual? _declaredGeometryContainer;
+    private Layoutable? _declaredGeometryContainerLayout;
+    private Layoutable? _declaredGeometrySlot;
+    private (int Width, int Height)? _declaredNativeViewportPixels;
+
+    /// <summary>
+    /// The geometry the slot will be revealed at: its container's arrangement
+    /// less the slot's own <see cref="Layoutable.Margin"/>. Pure so the rule can
+    /// be tested without a native window.
+    /// </summary>
+    internal static bool TryCalculateDeclaredViewportDips(
+        Rect containerBounds,
+        Thickness slotMargin,
+        out Size dips)
+    {
+        var width = containerBounds.Width - slotMargin.Left - slotMargin.Right;
+        var height = containerBounds.Height - slotMargin.Top - slotMargin.Bottom;
+        if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0)
+        {
+            dips = default;
+            return false;
+        }
+
+        dips = new Size(width, height);
+        return true;
+    }
+
+    private void AttachDeclaredGeometryListeners()
+    {
+        DetachDeclaredGeometryListeners();
+
+        if (this.GetVisualParent() is not Layoutable slot
+            || slot.GetVisualParent() is not Visual container)
+        {
+            ApplicateTrace.ModeToggle("DeclaredGeometry bind skipped=no-slot-or-container");
+            return;
+        }
+
+        _declaredGeometrySlot = slot;
+        _declaredGeometryContainer = container;
+        slot.PropertyChanged += OnDeclaredGeometrySourceChanged;
+        container.PropertyChanged += OnDeclaredGeometrySourceChanged;
+        if (container is Layoutable layoutableContainer)
+        {
+            // Runtime-proven necessary, 2026-08-10 F2:
+            //   DeclaredGeometry skipped=slot-visibility cause=no-native-handle
+            // At the instant the host hides the slot the WebView's platform
+            // handle does not exist yet (Avalonia re-establishes the native
+            // attachment after the reparent), so the FIRST and most valuable
+            // declaration — the one that precedes the document build — was
+            // being dropped, leaving the fix dependent on the container
+            // happening to resize later. On a startup where the table of
+            // contents is already open that never happens and nothing is
+            // declared at all.
+            //
+            // LayoutUpdated is the retry edge: the container is visible and
+            // laying out throughout the build, so this re-attempts on the very
+            // next layout pass after the handle appears. It is an EVENT, not a
+            // duration — no timer. Every attempt is idempotent: a failed write
+            // leaves _declaredNativeViewportPixels unset so the next pass
+            // retries, and a successful one dedupes every pass after it.
+            _declaredGeometryContainerLayout = layoutableContainer;
+            layoutableContainer.LayoutUpdated += OnDeclaredGeometryContainerLayoutUpdated;
+        }
+        ApplicateTrace.ModeToggle(
+            $"DeclaredGeometry bound slot={slot.GetType().Name} slotVisible={slot.IsVisible} "
+            + $"container={container.GetType().Name} containerBounds={container.Bounds}");
+        ApplyDeclaredNativeViewportGeometry("attach");
+    }
+
+    private void DetachDeclaredGeometryListeners()
+    {
+        if (_declaredGeometrySlot is not null)
+        {
+            _declaredGeometrySlot.PropertyChanged -= OnDeclaredGeometrySourceChanged;
+            _declaredGeometrySlot = null;
+        }
+
+        if (_declaredGeometryContainer is not null)
+        {
+            _declaredGeometryContainer.PropertyChanged -= OnDeclaredGeometrySourceChanged;
+            _declaredGeometryContainer = null;
+        }
+
+        if (_declaredGeometryContainerLayout is not null)
+        {
+            _declaredGeometryContainerLayout.LayoutUpdated -= OnDeclaredGeometryContainerLayoutUpdated;
+            _declaredGeometryContainerLayout = null;
+        }
+
+        _declaredNativeViewportPixels = null;
+    }
+
+    private void OnDeclaredGeometryContainerLayoutUpdated(object? sender, EventArgs e)
+        // traceSkips:false -- this edge fires on every layout pass, so its
+        // skips are noise; the semantic edges above still report theirs.
+        => ApplyDeclaredNativeViewportGeometry("container-layout", traceSkips: false);
+
+    private void OnDeclaredGeometrySourceChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        // Bounds: the container re-arranged (the TOC opened, the window
+        // resized) — follow it. IsVisible: the slot just entered or left the
+        // period Avalonia refuses to arrange — arm or disarm.
+        if (e.Property == Visual.BoundsProperty)
+        {
+            ApplyDeclaredNativeViewportGeometry("container-bounds");
+        }
+        else if (e.Property == Visual.IsVisibleProperty)
+        {
+            ApplyDeclaredNativeViewportGeometry("slot-visibility");
+        }
+    }
+
+    private void ApplyDeclaredNativeViewportGeometry(string reason, bool traceSkips = true)
+    {
+        if (!OperatingSystem.IsWindows() || !ApplicateNativeViewportDeclarationMode.IsEnabled)
+        {
+            return;
+        }
+
+        // Avalonia owns the native geometry whenever it is willing to arrange
+        // this subtree. The declaration owns it ONLY in the window Avalonia
+        // abdicates. Never both — and clearing the cache here is what makes the
+        // NEXT invisible window re-declare from scratch instead of trusting a
+        // value some other writer has since overwritten.
+        if (_webView.IsEffectivelyVisible)
+        {
+            _declaredNativeViewportPixels = null;
+            return;
+        }
+
+        // The offscreen hidden-paint transaction (Prepare/Complete
+        // NativeWebViewHiddenPaint, the Ctrl+E mode toggle) owns the HWND rect
+        // while it is in flight. Do not write across it.
+        if (_pendingNativeHiddenPaintPlacement is not null)
+        {
+            return;
+        }
+
+        // Past the visibility gate the declaration is ARMED: this is the window
+        // it owns, so every remaining bail-out is a silent no-fix and is named
+        // in the trace rather than left to be inferred.
+        if (_declaredGeometryContainer is null || _declaredGeometrySlot is null)
+        {
+            if (traceSkips)
+            {
+                ApplicateTrace.ModeToggle($"DeclaredGeometry skipped={reason} cause=unbound");
+            }
+
+            return;
+        }
+
+        if (!TryCalculateDeclaredViewportDips(
+                _declaredGeometryContainer.Bounds,
+                _declaredGeometrySlot.Margin,
+                out var dips))
+        {
+            if (traceSkips)
+            {
+                ApplicateTrace.ModeToggle(
+                    $"DeclaredGeometry skipped={reason} cause=degenerate-container bounds={_declaredGeometryContainer.Bounds}");
+            }
+
+            return;
+        }
+
+        // No TopLevel means no trustworthy RenderScaling, and declaring at the
+        // wrong scale would size the viewport worse than leaving it alone.
+        // Every bail-out on this path leaves the shipped reveal behaviour
+        // untouched: the declaration failing to arrive costs the stale frame,
+        // never the document.
+        var scaling = TopLevel.GetTopLevel(_webView)?.RenderScaling ?? 0.0;
+        if (!double.IsFinite(scaling) || scaling <= 0)
+        {
+            if (traceSkips)
+            {
+                ApplicateTrace.ModeToggle($"DeclaredGeometry skipped={reason} cause=no-toplevel-scaling");
+            }
+
+            return;
+        }
+
+        var pixels = ToNativeViewportPixels(dips, scaling);
+        if (_declaredNativeViewportPixels == pixels)
+        {
+            return;
+        }
+
+        var handle = _webView.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+        if (handle == IntPtr.Zero)
+        {
+            if (traceSkips)
+            {
+                ApplicateTrace.ModeToggle(
+                    $"DeclaredGeometry skipped={reason} cause=no-native-handle px={pixels.Width}x{pixels.Height}");
+            }
+
+            return;
+        }
+
+        // Resize only. The adapter HWND's POSITION is owned by Avalonia's
+        // NativeControlHost and, mid-reparent, by ParkNativeWebViewForReparent's
+        // offscreen park; SwpNoMove keeps both intact.
+        var flags = NativeMethods.SwpNoMove
+            | NativeMethods.SwpNoZOrder
+            | NativeMethods.SwpNoActivate
+            | NativeMethods.SwpNoOwnerZOrder
+            | NativeMethods.SwpNoCopyBits;
+        if (!NativeMethods.SetWindowPos(handle, IntPtr.Zero, 0, 0, pixels.Width, pixels.Height, flags))
+        {
+            if (traceSkips)
+            {
+                ApplicateTrace.ModeToggle(
+                    $"DeclaredGeometry skipped={reason} cause=setwindowpos-failed px={pixels.Width}x{pixels.Height}");
+            }
+
+            return;
+        }
+
+        _declaredNativeViewportPixels = pixels;
+
+        // The child tree is the channel Chromium's viewport actually tracks.
+        // Sizing the adapter HWND alone is not enough: WebView2 does not observe
+        // its parent window's size (the Win32 tutorial calls put_Bounds by hand,
+        // and NotifyParentWindowPositionChanged exists precisely because parent
+        // window messages are not observed), and Avalonia's WebView2 path never
+        // calls put_Bounds at all.
+        SyncNativeWebViewChildTree(handle);
+        ApplicateTrace.DiagMs(
+            "pane-seq",
+            "native-viewport-declared",
+            $"reason={reason} dips={dips.Width:F1}x{dips.Height:F1} scale={scaling:F2} px={pixels.Width}x{pixels.Height}");
     }
 
     private static void SetNativeWebViewTreeVisibility(IntPtr root, bool isVisible)
