@@ -278,6 +278,36 @@ public sealed class ApplicateSiblingMountTests
     }
 
     [Fact]
+    public void CoverSubscribesToOwnerEventsOnlyAfterShowReturns()
+    {
+        var coverWindow = File.ReadAllText(CoverWindowSourcePath);
+
+        var show = coverWindow.IndexOf(".Show(owner)", StringComparison.Ordinal);
+        var position = coverWindow.IndexOf("_owner.PositionChanged += OnOwnerPositionChanged", StringComparison.Ordinal);
+        var size = coverWindow.IndexOf("_owner.SizeChanged += OnOwnerSizeChanged", StringComparison.Ordinal);
+        var resync = coverWindow.IndexOf("ResyncGeometryIfStale(topLeft, pixelSize);", StringComparison.Ordinal);
+
+        Assert.True(show >= 0);
+
+        // Both handlers mutate the cover window and OnOwnerSizeChanged CLOSES it, so
+        // subscribing before Show opens a re-entrancy window: an owner resize delivered
+        // while Avalonia's ShowCore is still on the stack destroys the window it is
+        // initialising, and the next dereference throws "Windowing backend wasn't
+        // properly initialized." A maximize arrives as a SENT message, so it lands at any
+        // USER32 wait point inside Show rather than only at a pump boundary.
+        //
+        // The ORDER is the entire invariant, which is why it is asserted as order. The
+        // sibling test above asserts only that these lines EXIST, so it stays green both
+        // before and after the regression this one exists to catch.
+        Assert.True(size > show, "_owner.SizeChanged must be subscribed only AFTER _window.Show(owner) returns");
+        Assert.True(position > show, "_owner.PositionChanged must be subscribed only AFTER _window.Show(owner) returns");
+
+        // A resize arriving during Show is seen by nobody, so the geometry Show stamped is
+        // stale. The resync repairs it, and must run with the handlers already live.
+        Assert.True(resync > size, "the post-Show geometry resync must run after both subscriptions");
+    }
+
+    [Fact]
     public void TransactionCommitDisarmsCompositorCoverBeforeNextModeSwitch()
     {
         var source = File.ReadAllText(AirspaceCompositorSourcePath);

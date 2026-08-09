@@ -107,12 +107,16 @@ internal sealed class ApplicateModeRevealCoverWindow : IDisposable
             WindowStartupLocation = WindowStartupLocation.Manual
         };
 
-        _owner.PositionChanged += OnOwnerPositionChanged;
-        _owner.SizeChanged += OnOwnerSizeChanged;
-        _window.Show(owner);
-        _window.Position = topLeft;
-        _window.Topmost = true;
-        if (TryGetPlatformHandle(_window, out var handle))
+        // Work through a local for the rest of the method. `Hide()` nulls the field
+        // (:161), and there is a synchronous route into it from inside this call —
+        // the shell's Closed event reaches Dispose() and so Hide() — which would
+        // otherwise NRE on the very next line.
+        var window = _window;
+
+        window.Show(owner);
+        window.Position = topLeft;
+        window.Topmost = true;
+        if (TryGetPlatformHandle(window, out var handle))
         {
             NativeMethods.SetWindowPos(
                 handle,
@@ -131,12 +135,44 @@ internal sealed class ApplicateModeRevealCoverWindow : IDisposable
         // the cover Window can present one frame of unsized/unpainted content,
         // leaking a sliver of the teardown the cover exists to hide. Mirrors the
         // mode-toggle bridge's post-Show UpdateLayout.
-        _window.UpdateLayout();
+        window.UpdateLayout();
 
         ApplicateTrace.DiagMs(
             "pane-seq",
             "bridge-cover-window-shown",
             $"screen={topLeft.X},{topLeft.Y} size={size.Width:F0}x{size.Height:F0} px={pixelSize.Width}x{pixelSize.Height} brush={DescribeBrush(background)} content={contentKind}");
+
+        // Subscribe only now, with Show fully returned and every mutation of the
+        // window done. BOTH handlers mutate this window and OnOwnerSizeChanged
+        // CLOSES it, so subscribing before Show opens a re-entrancy window: an owner
+        // resize arriving mid-Show destroys the window Avalonia is still initialising,
+        // and Avalonia then dereferences its now-null platform impl in
+        // SetExpectedScaling — "Windowing backend wasn't properly initialized."
+        // A maximize is delivered as a SENT message, so it lands at any USER32 wait
+        // point inside Show, not only at a message-pump boundary.
+        // Runtime evidence: across 46/46 crash logs the owner's handler had fired
+        // (repositioned=1, owner-resized-hidden=1) while "bridge-cover-window-shown"
+        // above — which only runs once Show returns — appeared 0 times.
+        // The same re-entrancy the local above guards against can also tear the cover
+        // down outright: the shell's Closed event reaches Dispose() and so Hide()
+        // synchronously, which nulls _owner (:173) along with _window. Subscribing then
+        // would dereference null, and even if it did not it would leak handlers Hide()
+        // has already unsubscribed. Report it with its own mark rather than returning
+        // false silently — bridge-cover-window-shown above is the validation harness's
+        // oracle, and a silent abort would leave it saying the cover is up when it is not.
+        if (_owner is null || _window is null)
+        {
+            ApplicateTrace.DiagMs("pane-seq", "bridge-cover-window-show-aborted", "reason=torn-down-during-show");
+            return false;
+        }
+
+        _owner.PositionChanged += OnOwnerPositionChanged;
+        _owner.SizeChanged += OnOwnerSizeChanged;
+
+        // A resize that arrived while Show was on the stack was observed by nobody,
+        // and the geometry stamped above is the pre-Show one. Re-read the host once,
+        // now that the handlers are live so nothing can be missed between the two.
+        ResyncGeometryIfStale(topLeft, pixelSize);
         return true;
     }
 
@@ -270,6 +306,35 @@ internal sealed class ApplicateModeRevealCoverWindow : IDisposable
             "pane-seq",
             "bridge-cover-window-repositioned",
             $"screen={topLeft.X},{topLeft.Y} px={_pixelSize.Width}x{_pixelSize.Height}");
+    }
+
+    /// <summary>
+    /// Repairs geometry for a host resize that landed while <c>Show</c> was still on the
+    /// stack, where no handler was subscribed to see it. Compares against the values
+    /// <c>Show</c> actually stamped rather than against the window's own position, which
+    /// the platform may have adjusted. Emits its own mark only when it does something, so
+    /// its presence is a direct signal that a resize was missed rather than background noise.
+    /// </summary>
+    private void ResyncGeometryIfStale(PixelPoint shownTopLeft, PixelSize shownPixelSize)
+    {
+        if (_window is null || _host is null)
+        {
+            return;
+        }
+
+        var topLeft = _host.PointToScreen(new Point(0, 0));
+        var pixelSize = ResolveHostPixelSize(_host, _host.Bounds.Size);
+        if (topLeft == shownTopLeft && pixelSize == shownPixelSize)
+        {
+            return;
+        }
+
+        ApplicateTrace.DiagMs(
+            "pane-seq",
+            "bridge-cover-geometry-resynced",
+            $"fromScreen={shownTopLeft.X},{shownTopLeft.Y} fromPx={shownPixelSize.Width}x{shownPixelSize.Height} "
+            + $"toScreen={topLeft.X},{topLeft.Y} toPx={pixelSize.Width}x{pixelSize.Height}");
+        RepositionToHost();
     }
 
     private static PixelSize ResolveHostPixelSize(Control host, Size size)
