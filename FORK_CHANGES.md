@@ -63,8 +63,11 @@ This fork keeps upstream MarkMello source files unchanged. Fork-specific behavio
 
 ## Renderer Pipeline Scope
 
-- The WebView renderer hides the document body, minimap, and width-resizer handle until the bootstrap pipeline finishes math + mermaid + code-block rendering and posts `layout-ready`. Without this gate the user briefly sees a fallback state on tab switch and fresh launch (web fonts not yet swapped, `\[ ... \]` math placeholders, raw mermaid source, width handle at a stale X coordinate). The reveal uses a 120ms CSS opacity transition shared by all three surfaces.
-- The hide-rule is scoped to `body > main.mm-document` (and the minimap aside, and the width-handle div) so that the minimap's cloned `.mm-document` subtree is not affected; the clone always renders at full opacity inside the minimap container.
+- The document is withheld until it is readable, so the user does not watch a fallback state assemble — web fonts not yet swapped, `\[ ... \]` math placeholders, raw mermaid source, a width handle at a stale X coordinate. **Corrected 2026-08-09**: the paragraph that stood here described a mechanism that does not exist, and misled three separate investigations of a reported flicker before being checked against the code. What actually happens:
+  - **The three surfaces are gated separately, not together.** The document body is covered by an opaque full-viewport shield the host raises and drops (`renderer.ts:766-820`); the width handle waits on its own `hasInitialLayoutSettled` flag; the minimap waits on its own visibility decision.
+  - **The reveal is an instant cut, not a fade.** The shield is removed outright with no transition. There is no 120 ms opacity transition anywhere on this path — the only 120 ms in the stylesheet governs a table cell's background.
+  - **`layout-ready` does not mean the document has settled.** It means the *initially visible* math reached a terminal state **or a 1200 ms timeout expired**, fonts were awaited for at most 250 ms, and two frames were awaited or a 120 ms fallback fired. Mermaid and syntax highlighting are explicitly deferred past it — for documents that contain them the host holds the reveal separately, on `post-ready-enhancements-complete`; for documents that do not, the reveal happens on `layout-ready` alone.
+- The document body's own hide is the host's shield, so the minimap's cloned `.mm-document` subtree is unaffected either way; the clone always renders at full opacity inside the minimap container.
 
 ## Release Scope (v0.3.32-applicate)
 
