@@ -2,3 +2,13 @@
 # bytes stable on Windows runners instead of letting autocrlf rewrite newlines.
 src/MarkMello.Applicate.Desktop/RendererWeb/assets/**/*.js text eol=lf
 src/MarkMello.Applicate.Desktop/RendererWeb/assets/**/*.css text eol=lf
+
+# The renderer's source-text tests read renderer.ts and assert multi-line
+# fragments joined with "\n" (handleHostMessageLoadDocument.test.ts:271, :288).
+# Windows runners check out with autocrlf, so those substrings never match there
+# — the tests passed on every LF working tree and failed on every CI run. They
+# had been failing since the workflow was written and nobody could see it,
+# because the verify step gated only on its last command (fixed in fe2fdbd);
+# the v0.3.32 release log shows the identical two failures under a green job.
+src/MarkMello.Applicate.Desktop/RendererWeb/src/**/*.ts text eol=lf
+src/MarkMello.Applicate.Desktop/RendererWeb/vitest/**/*.ts text eol=lf
