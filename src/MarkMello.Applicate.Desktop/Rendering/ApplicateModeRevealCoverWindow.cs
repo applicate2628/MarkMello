@@ -40,6 +40,76 @@ internal sealed class ApplicateModeRevealCoverWindow : IDisposable
     private DispatcherTimer? _hideTimer;
     private long _hideGeneration;
 
+    /// <summary>
+    /// The cover window itself, carrying one added invariant:
+    /// <b>a window may not be destroyed while its own <c>Show</c> is executing.</b>
+    /// </summary>
+    /// <remarks>
+    /// Avalonia's <c>ShowCore</c> publishes the window to the framework (raising
+    /// <c>WindowOpenedEvent</c>) and then spends some fifty further lines dereferencing that
+    /// same window's platform state. One of those lines — <c>SetEffectiveIcon</c>, one line
+    /// before <c>SetExpectedScaling</c> — reaches Win32 through
+    /// <c>TaskBarList.SetOverlayIcon</c>, and that COM call pumps. A close already pending on
+    /// the SHELL is therefore delivered from inside our own <c>Show</c>: the shell tears down
+    /// synchronously, its <c>Closed</c> handler reaches
+    /// <see cref="ApplicateModeRevealCoverWindow.Hide"/>, and this cover is destroyed —
+    /// <c>TopLevel.HandleClosed</c> nulls its platform impl. Execution then returns into
+    /// <c>ShowCore</c>, which dereferences that impl on the very next line:
+    /// "Windowing backend wasn't properly initialized." Measured 12/12 by the
+    /// close-at-first-compositor-frame harness, on both the previous fix and its successor;
+    /// the icon pump is unconditional on a first <c>Show</c>, so only whether a close is
+    /// pending varies — which is why the failure is a certainty rather than a flake.
+    ///
+    /// <para>The barrier lives here, on the object whose invariant is violated, rather than on
+    /// any one caller: <c>OnClosing</c> is the single chokepoint every MANAGED destroyer
+    /// passes (both <c>Window.CloseCore</c> and <c>Window.HandleClosing</c> route through
+    /// <c>ShouldCancelClose</c>), so the application's own <c>Hide</c>, a platform close on
+    /// the cover, and the desktop lifetime's shutdown sweep are all covered by one rule.</para>
+    ///
+    /// <para>The destruction is refused, never dropped: it is recorded in
+    /// <see cref="DeferredCloseReason"/> and carried out by
+    /// <see cref="ApplicateModeRevealCoverWindow.Show"/>'s <c>finally</c> the instant the
+    /// interval closes. The deferral therefore lasts exactly the remainder of one synchronous
+    /// call — no timer, no delay, no scheduled work, nothing time-based.</para>
+    /// </remarks>
+    private sealed class CoverWindow : Window
+    {
+        /// <summary>
+        /// True from construction until <see cref="ApplicateModeRevealCoverWindow.Show"/>'s
+        /// <c>finally</c> — the whole interval during which this window's platform state is
+        /// being read by framework code that cannot survive its destruction. It opens at
+        /// construction rather than at <c>Show(owner)</c> because a teardown arriving between
+        /// the two would destroy the window and turn the crash into
+        /// "Cannot re-show a closed window": a substituted failure, not a fix.
+        /// </summary>
+        internal bool IsShowing { get; set; }
+
+        /// <summary>
+        /// The reason carried by the first close vetoed during the interval, or null if none
+        /// was. Non-null is both <c>Show</c>'s abort signal and the drain's trigger.
+        /// </summary>
+        internal WindowCloseReason? DeferredCloseReason { get; private set; }
+
+        protected override void OnClosing(WindowClosingEventArgs e)
+        {
+            if (IsShowing)
+            {
+                DeferredCloseReason ??= e.CloseReason;
+                e.Cancel = true;
+                ApplicateTrace.DiagMs(
+                    "pane-seq",
+                    "bridge-cover-close-deferred",
+                    $"reason={e.CloseReason} programmatic={e.IsProgrammatic}");
+
+                // Deliberately does NOT call base: the Closing event must not observe a close
+                // this window is refusing, and no subscriber may clear the veto.
+                return;
+            }
+
+            base.OnClosing(e);
+        }
+    }
+
     public bool Show(Control host, ThemeVariant? themeVariant = null)
         => Show(host, themeVariant, content: null, contentKind: "shield");
 
@@ -62,6 +132,27 @@ internal sealed class ApplicateModeRevealCoverWindow : IDisposable
         var owner = TopLevel.GetTopLevel(host) as Window;
         if (owner is null)
         {
+            return false;
+        }
+
+        // The owner preconditions Avalonia publishes and enforces for itself, in
+        // Window.ShowCore -> EnsureParentStateBeforeShow, checked here before anything is
+        // constructed. The startup cover is raised from a dispatcher-posted operation whose
+        // only guard is the compositor's `_released` flag, and StartupRevealSession.Dispose
+        // sets `_disposed` WITHOUT setting `_released` — so a queued raise can legitimately
+        // run after the shell is gone and ask Avalonia to parent a window to a corpse.
+        // Avalonia answers that with "Cannot show a window with a closed owner." Refusing to
+        // raise a cover over a dead shell is the correct behaviour, not a suppressed symptom;
+        // the third documented precondition (owner == this) cannot hold, since owner is the
+        // shell.
+        //
+        // Note for future edits: do NOT spell the raise call literally in a comment above the
+        // real call site. A source-text guard anchors on the FIRST occurrence of that spelling
+        // to prove the owner handlers are subscribed only after the raise returns, and a
+        // mention in a comment moves the anchor and voids the guard while it still passes.
+        if (owner.PlatformImpl is null || !owner.IsVisible)
+        {
+            ApplicateTrace.DiagMs("pane-seq", "bridge-cover-window-show-skipped", "reason=owner-closed");
             return false;
         }
 
@@ -90,7 +181,10 @@ internal sealed class ApplicateModeRevealCoverWindow : IDisposable
             IsHitTestVisible = false,
             Width = size.Width
         };
-        _window = new Window
+        // Work through a local for the rest of the method. `Hide()` nulls the field, and
+        // there is a synchronous route into it from inside this call — the shell's Closed
+        // event reaches Dispose() and so Hide() — which would otherwise NRE below.
+        var window = new CoverWindow
         {
             Background = background,
             CanResize = false,
@@ -107,73 +201,175 @@ internal sealed class ApplicateModeRevealCoverWindow : IDisposable
             WindowStartupLocation = WindowStartupLocation.Manual
         };
 
-        // Work through a local for the rest of the method. `Hide()` nulls the field
-        // (:161), and there is a synchronous route into it from inside this call —
-        // the shell's Closed event reaches Dispose() and so Hide() — which would
-        // otherwise NRE on the very next line.
-        var window = _window;
+        // The hazard interval opens HERE, at construction — not at Show(owner). See
+        // CoverWindow.IsShowing: a teardown landing in the gap between the two would
+        // destroy the window and substitute a different exception for the one being fixed.
+        window.IsShowing = true;
+        _window = window;
 
-        window.Show(owner);
-        window.Position = topLeft;
-        window.Topmost = true;
-        if (TryGetPlatformHandle(window, out var handle))
+        try
         {
-            NativeMethods.SetWindowPos(
-                handle,
-                NativeMethods.HwndTopmost,
-                topLeft.X,
-                topLeft.Y,
-                pixelSize.Width,
-                pixelSize.Height,
-                NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
+            window.Show(owner);
+
+            // The veto fired while Avalonia's ShowCore was still on the stack, so this
+            // window is doomed and the finally below destroys it. Stamp no geometry, run no
+            // layout pass, subscribe to nothing — and above all do not emit
+            // bridge-cover-window-shown, which is every validation harness's "a cover is
+            // up" oracle. `false` is what this method already returned on this path before
+            // the veto existed (via the torn-down check further down, because the re-entrant
+            // Hide() had nulled _owner); it is now decided one step earlier and for a
+            // reason the trace states.
+            if (window.DeferredCloseReason is not null)
+            {
+                ApplicateTrace.DiagMs(
+                    "pane-seq",
+                    "bridge-cover-window-show-aborted",
+                    "reason=close-deferred-during-show");
+                return false;
+            }
+
+            window.Position = topLeft;
+            window.Topmost = true;
+            if (TryGetPlatformHandle(window, out var handle))
+            {
+                NativeMethods.SetWindowPos(
+                    handle,
+                    NativeMethods.HwndTopmost,
+                    topLeft.X,
+                    topLeft.Y,
+                    pixelSize.Width,
+                    pixelSize.Height,
+                    NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
+            }
+
+            // Force a synchronous layout pass so the solid cover content is measured
+            // and arranged before Show() returns. Callers that raise the cover
+            // immediately BEFORE a synchronous teardown (the document-switch
+            // cover-first path) rely on the cover being painted first; without this
+            // the cover Window can present one frame of unsized/unpainted content,
+            // leaking a sliver of the teardown the cover exists to hide. Mirrors the
+            // mode-toggle bridge's post-Show UpdateLayout.
+            window.UpdateLayout();
+
+            ApplicateTrace.DiagMs(
+                "pane-seq",
+                "bridge-cover-window-shown",
+                $"screen={topLeft.X},{topLeft.Y} size={size.Width:F0}x{size.Height:F0} px={pixelSize.Width}x{pixelSize.Height} brush={DescribeBrush(background)} content={contentKind}");
+
+            // Subscribe only now, with Show fully returned and every mutation of the
+            // window done. BOTH handlers mutate this window and OnOwnerSizeChanged
+            // CLOSES it, so subscribing before Show opens a re-entrancy window: an owner
+            // resize arriving mid-Show destroys the window Avalonia is still initialising,
+            // and Avalonia then dereferences its now-null platform impl in
+            // SetExpectedScaling — "Windowing backend wasn't properly initialized."
+            // A maximize is delivered as a SENT message, so it lands at any USER32 wait
+            // point inside Show, not only at a message-pump boundary.
+            // Runtime evidence: across 46/46 crash logs the owner's handler had fired
+            // (repositioned=1, owner-resized-hidden=1) while "bridge-cover-window-shown"
+            // above — which only runs once Show returns — appeared 0 times.
+            // The same re-entrancy the local above guards against can also tear the cover
+            // down outright: the shell's Closed event reaches Dispose() and so Hide()
+            // synchronously, which nulls _owner along with _window. Subscribing then
+            // would dereference null, and even if it did not it would leak handlers Hide()
+            // has already unsubscribed. The veto above now catches that case one step
+            // earlier, but this stays as the belt-and-braces for any future path that
+            // tears the instance down WITHOUT closing the window, and it keeps emitting
+            // its own mark rather than returning false silently — bridge-cover-window-shown
+            // above is the validation harness's oracle, and a silent abort would leave it
+            // saying the cover is up when it is not.
+            if (_owner is null || _window is null)
+            {
+                ApplicateTrace.DiagMs("pane-seq", "bridge-cover-window-show-aborted", "reason=torn-down-during-show");
+                return false;
+            }
+
+            _owner.PositionChanged += OnOwnerPositionChanged;
+            _owner.SizeChanged += OnOwnerSizeChanged;
+
+            // A resize that arrived while Show was on the stack was observed by nobody,
+            // and the geometry stamped above is the pre-Show one. Re-read the host once,
+            // now that the handlers are live so nothing can be missed between the two.
+            ResyncGeometryIfStale(topLeft, pixelSize);
+            return true;
         }
-
-        // Force a synchronous layout pass so the solid cover content is measured
-        // and arranged before Show() returns. Callers that raise the cover
-        // immediately BEFORE a synchronous teardown (the document-switch
-        // cover-first path) rely on the cover being painted first; without this
-        // the cover Window can present one frame of unsized/unpainted content,
-        // leaking a sliver of the teardown the cover exists to hide. Mirrors the
-        // mode-toggle bridge's post-Show UpdateLayout.
-        window.UpdateLayout();
-
-        ApplicateTrace.DiagMs(
-            "pane-seq",
-            "bridge-cover-window-shown",
-            $"screen={topLeft.X},{topLeft.Y} size={size.Width:F0}x{size.Height:F0} px={pixelSize.Width}x{pixelSize.Height} brush={DescribeBrush(background)} content={contentKind}");
-
-        // Subscribe only now, with Show fully returned and every mutation of the
-        // window done. BOTH handlers mutate this window and OnOwnerSizeChanged
-        // CLOSES it, so subscribing before Show opens a re-entrancy window: an owner
-        // resize arriving mid-Show destroys the window Avalonia is still initialising,
-        // and Avalonia then dereferences its now-null platform impl in
-        // SetExpectedScaling — "Windowing backend wasn't properly initialized."
-        // A maximize is delivered as a SENT message, so it lands at any USER32 wait
-        // point inside Show, not only at a message-pump boundary.
-        // Runtime evidence: across 46/46 crash logs the owner's handler had fired
-        // (repositioned=1, owner-resized-hidden=1) while "bridge-cover-window-shown"
-        // above — which only runs once Show returns — appeared 0 times.
-        // The same re-entrancy the local above guards against can also tear the cover
-        // down outright: the shell's Closed event reaches Dispose() and so Hide()
-        // synchronously, which nulls _owner (:173) along with _window. Subscribing then
-        // would dereference null, and even if it did not it would leak handlers Hide()
-        // has already unsubscribed. Report it with its own mark rather than returning
-        // false silently — bridge-cover-window-shown above is the validation harness's
-        // oracle, and a silent abort would leave it saying the cover is up when it is not.
-        if (_owner is null || _window is null)
+        finally
         {
-            ApplicateTrace.DiagMs("pane-seq", "bridge-cover-window-show-aborted", "reason=torn-down-during-show");
-            return false;
+            // The interval closes the moment control leaves the body, by any route: the
+            // success return, either abort return, or an exception out of Show,
+            // SetWindowPos or UpdateLayout. That much is unconditional — clearing
+            // IsShowing is what re-arms ordinary destruction.
+            //
+            // The DRAIN below is narrower on purpose, and the difference matters: it runs
+            // only when a close was actually vetoed. An exception with no deferral pending
+            // therefore leaves the window alive — exactly as it did before this change, so
+            // nothing regressed, but this is not an exception-safety net and must not be
+            // read as one.
+            //
+            // When a close WAS vetoed, draining it is not optional. A cover left alive is a
+            // permanent opaque rectangle over the document, and it also keeps the process
+            // up: the desktop lifetime's close-driven auto-shutdown only fires at
+            // _windows.Count == 0, so a surviving cover means it never fires at all.
+            window.IsShowing = false;
+            if (window.DeferredCloseReason is { } deferred)
+            {
+                if (ReferenceEquals(_window, window))
+                {
+                    // Nothing tore this instance down, so its fields still describe THIS
+                    // window and Hide() is the only correct teardown: it unsubscribes both
+                    // owner handlers, clears _owner, _host, _shield and _pixelSize, and
+                    // cancels any animated hide. Its Close() is no longer vetoed, because
+                    // IsShowing went false one line above. Nulling _window by hand instead
+                    // would leak both owner subscriptions and the host reference.
+                    Hide();
+                }
+                else
+                {
+                    // Either Hide() already ran re-entrantly during Show — the measured
+                    // path, which left _window null — or a later session replaced _window.
+                    // Either way this instance's fields belong to somebody else: destroy
+                    // only our own local and touch nothing that is no longer ours.
+                    window.Content = null;
+                    window.Close();
+                }
+
+                ApplicateTrace.DiagMs("pane-seq", "bridge-cover-close-drained", $"reason={deferred}");
+
+                // A deferred application- or OS-shutdown close was answered "cancel" by the
+                // veto, and the desktop lifetime reads a surviving window as "shutdown
+                // refused". Re-issue it so nothing is swallowed.
+                //
+                // REACHABLE, and this arm is load-bearing rather than defensive. A review
+                // pass called it dead on the grounds that the lifetime's shutdown sweep
+                // cannot run while this cover is registered. That is true of exactly ONE
+                // route — the auto-trigger in HandleWindowClosed, which fires only at
+                // _windows.Count == 0. It is NOT true of a Windows session end. There,
+                // WM_QUERYENDSESSION is handled synchronously inside the window procedure
+                // (Win32Platform.cs:152-160) and goes straight to DoShutdown, which never
+                // consults the window count. Its sweep selects on `item.Owner == null`, and
+                // at the pump point that opens this whole interval — SetEffectiveIcon at
+                // Window.cs:1051 — the cover is already registered (:1040) but does not
+                // receive its owner until :1071, twenty lines later. So the sweep selects
+                // the cover directly, carrying OSShutdown.
+                //
+                // On that route `force` is false, so `ignoreCancel` is false and the veto is
+                // HONOURED: DoShutdown returns false, the application answers Windows "no",
+                // and it keeps running with an invisible cover over the document. This arm
+                // is what turns that into a correct exit. Deleting it would introduce a bug.
+                //
+                // Not covered by the harness, and cannot be: it closes the window
+                // programmatically, so it can only ever produce WindowClosing. The absence
+                // of a shutdown reason across 60 measured runs is a property of the
+                // instrument, not of the system. `ASSUMPTION (UNVERIFIED)`: that this arm
+                // behaves correctly when it does fire — settled only by a real session end,
+                // or by a test if Avalonia's headless platform registers
+                // IPlatformLifetimeEventsImpl, which is itself unchecked.
+                if (deferred is WindowCloseReason.ApplicationShutdown or WindowCloseReason.OSShutdown)
+                {
+                    (Avalonia.Application.Current?.ApplicationLifetime
+                        as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)?.Shutdown();
+                }
+            }
         }
-
-        _owner.PositionChanged += OnOwnerPositionChanged;
-        _owner.SizeChanged += OnOwnerSizeChanged;
-
-        // A resize that arrived while Show was on the stack was observed by nobody,
-        // and the geometry stamped above is the pre-Show one. Re-read the host once,
-        // now that the handlers are live so nothing can be missed between the two.
-        ResyncGeometryIfStale(topLeft, pixelSize);
-        return true;
     }
 
     public void Hide()

@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -51,6 +52,17 @@ public sealed class ApplicateSiblingMountTests
         "RendererWeb",
         "assets",
         "renderer.css");
+    private static readonly string SrcRootPath = Path.Combine(
+        AppContext.BaseDirectory,
+        "..", "..", "..", "..", "..",
+        "src");
+    private static readonly string MainWindowSourcePath = Path.Combine(
+        AppContext.BaseDirectory,
+        "..", "..", "..", "..", "..",
+        "src",
+        "MarkMello.Presentation",
+        "Views",
+        "MainWindow.axaml.cs");
 
     private static ApplicateSiblingMountBridge MakeBridge(
         FakeMainWindowVm vm,
@@ -265,7 +277,12 @@ public sealed class ApplicateSiblingMountTests
         Assert.Contains("ApplicateModeRevealCoverWindow", compositor, StringComparison.Ordinal);
         Assert.Contains("ModeRevealSession", compositor, StringComparison.Ordinal);
         Assert.DoesNotContain("_modeRevealCoverPopup", bridge, StringComparison.Ordinal);
-        Assert.Contains("new Window", coverWindow, StringComparison.Ordinal);
+        // The cover is still its own top-level Window; it is now a Window SUBCLASS, because
+        // the subclass is where the "may not be destroyed mid-Show" veto lives. Assert both
+        // halves so the invariant this test guards — separate top-level window, not an
+        // in-tree overlay — stays explicit after the type changed.
+        Assert.Contains("class CoverWindow : Window", coverWindow, StringComparison.Ordinal);
+        Assert.Contains("new CoverWindow", coverWindow, StringComparison.Ordinal);
         Assert.Contains("ShowInTaskbar = false", coverWindow, StringComparison.Ordinal);
         Assert.Contains("ShowActivated = false", coverWindow, StringComparison.Ordinal);
         Assert.Contains("WindowDecorations = WindowDecorations.None", coverWindow, StringComparison.Ordinal);
@@ -275,6 +292,116 @@ public sealed class ApplicateSiblingMountTests
         Assert.Contains("bridge-cover-window-repositioned", coverWindow, StringComparison.Ordinal);
         Assert.Contains("bridge-cover-cancelled", compositor, StringComparison.Ordinal);
         Assert.DoesNotContain("bridge-cover-cancelled", bridge, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CoverCloseVetoIsNotBypassableByTheDesktopLifetimeShutdownSweep()
+    {
+        // ApplicateModeRevealCoverWindow.CoverWindow refuses a close while its own Show is
+        // executing, and Avalonia honours that refusal at exactly one chokepoint:
+        // ShouldCancelClose. There is one bypass — CloseCore's `ignoreCancel`, which the
+        // desktop lifetime's shutdown sweep sets when it is forced, or when ShutdownMode is
+        // OnMainWindowClose. Two repository facts keep that bypass out of reach today, and
+        // BOTH are one edit away from silently expiring, taking the fix with them:
+        //
+        //   1. ShutdownMode is never assigned, so it stays the enum default
+        //      OnLastWindowClose. The sweep is then reached only through TryShutdown, which
+        //      requires an EMPTY window list — and the cover is in that list for the whole
+        //      hazard interval, because Avalonia registers it before the interval opens.
+        //   2. The only forced Shutdown() route is ShutdownClassicDesktopLifetime, and both
+        //      of its call sites are startup-smoke-test-gated.
+        //
+        // Assert both as source text. A future edit that assigns ShutdownMode, or that calls
+        // ShutdownClassicDesktopLifetime from an ungated path, must re-read the veto's
+        // reachability argument rather than discover the crash in the field.
+        // Resolve first: the shared path helpers above are built out of AppContext.BaseDirectory,
+        // so the unresolved string still carries the test binary's own "\bin\Debug\" segments and
+        // a bin/obj filter applied to it would reject every file.
+        var srcRoot = Path.GetFullPath(SrcRootPath);
+        var sources = Directory
+            .EnumerateFiles(srcRoot, "*.cs", SearchOption.AllDirectories)
+            .Where(path =>
+            {
+                var relative = Path.GetRelativePath(srcRoot, path);
+                return !relative.Contains(
+                        $"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}",
+                        StringComparison.OrdinalIgnoreCase)
+                    && !relative.Contains(
+                        $"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}",
+                        StringComparison.OrdinalIgnoreCase);
+            })
+            .ToArray();
+
+        Assert.NotEmpty(sources);
+
+        var mainWindowFullPath = Path.GetFullPath(MainWindowSourcePath);
+        foreach (var path in sources)
+        {
+            var text = File.ReadAllText(path);
+
+            // Not "no assignment" but "no mention": the distinction between reading and
+            // assigning ShutdownMode is not decidable from text, and the exclusion above is
+            // thin enough that any touch deserves a human re-read.
+            Assert.DoesNotContain("ShutdownMode", text, StringComparison.Ordinal);
+
+            if (!string.Equals(Path.GetFullPath(path), mainWindowFullPath, StringComparison.OrdinalIgnoreCase))
+            {
+                Assert.DoesNotContain("ShutdownClassicDesktopLifetime", text, StringComparison.Ordinal);
+            }
+        }
+
+        var mainWindow = File.ReadAllText(MainWindowSourcePath);
+        var smokeCatchGate = mainWindow.IndexOf(
+            "catch (Exception exception) when (_startupSmokeTestOptions.IsEnabled)",
+            StringComparison.Ordinal);
+        var failureExit = mainWindow.IndexOf("ShutdownClassicDesktopLifetime(exitCode: 1)", StringComparison.Ordinal);
+        var smokeReturnGate = mainWindow.IndexOf("if (!_startupSmokeTestOptions.IsEnabled)", StringComparison.Ordinal);
+        var successExit = mainWindow.IndexOf("ShutdownClassicDesktopLifetime(exitCode: 0)", StringComparison.Ordinal);
+
+        Assert.True(smokeCatchGate >= 0, "the smoke-test-gated catch clause is gone");
+        Assert.True(failureExit > smokeCatchGate, "the exitCode:1 shutdown is no longer inside the smoke-test-gated catch");
+        Assert.True(smokeReturnGate >= 0, "the smoke-test early return is gone");
+        Assert.True(successExit > smokeReturnGate, "the exitCode:0 shutdown is no longer behind the smoke-test early return");
+
+        // Exactly three mentions: the declaration plus those two call sites.
+        var mentions = 0;
+        for (var index = mainWindow.IndexOf("ShutdownClassicDesktopLifetime", StringComparison.Ordinal);
+             index >= 0;
+             index = mainWindow.IndexOf("ShutdownClassicDesktopLifetime", index + 1, StringComparison.Ordinal))
+        {
+            mentions++;
+        }
+
+        Assert.Equal(3, mentions);
+    }
+
+    [Fact]
+    public void CoverRefusesDestructionWhileItsOwnShowIsExecuting()
+    {
+        var coverWindow = File.ReadAllText(CoverWindowSourcePath);
+
+        // The veto and its drain are one mechanism: a refusal with no drain is a cover that
+        // never dies and a process that never exits, because the desktop lifetime shuts down
+        // only when the LAST window closes. Assert the pair, and assert the ORDER that makes
+        // the drain's own Close() legal — IsShowing must be cleared before the teardown runs,
+        // or the drain vetoes itself and the deferral becomes permanent.
+        Assert.Contains("protected override void OnClosing(WindowClosingEventArgs e)", coverWindow, StringComparison.Ordinal);
+        Assert.Contains("DeferredCloseReason ??= e.CloseReason;", coverWindow, StringComparison.Ordinal);
+        Assert.Contains("e.Cancel = true;", coverWindow, StringComparison.Ordinal);
+        Assert.Contains("bridge-cover-close-deferred", coverWindow, StringComparison.Ordinal);
+        Assert.Contains("bridge-cover-close-drained", coverWindow, StringComparison.Ordinal);
+
+        var construction = coverWindow.IndexOf("new CoverWindow", StringComparison.Ordinal);
+        var intervalOpens = coverWindow.IndexOf("window.IsShowing = true;", StringComparison.Ordinal);
+        var show = coverWindow.IndexOf(".Show(owner)", StringComparison.Ordinal);
+        var intervalCloses = coverWindow.IndexOf("window.IsShowing = false;", StringComparison.Ordinal);
+        var drain = coverWindow.IndexOf("window.DeferredCloseReason is { } deferred", StringComparison.Ordinal);
+
+        Assert.True(construction >= 0);
+        Assert.True(intervalOpens > construction, "the interval must open at construction, not at Show");
+        Assert.True(show > intervalOpens, "Show must run inside the interval");
+        Assert.True(intervalCloses > show, "the interval must stay open across the whole of Show");
+        Assert.True(drain > intervalCloses, "the drain must run with the veto already lifted");
     }
 
     [Fact]
