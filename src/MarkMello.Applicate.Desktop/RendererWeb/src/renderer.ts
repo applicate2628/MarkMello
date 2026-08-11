@@ -260,7 +260,8 @@ let layoutReadyGeneration = 0;
 // owning function because anchors in this file drift.
 //
 // Sole writer: resetModuleGlobalsForLoadDocument, which loadDocument.ts routes every
-// load-document, load-cached-document and clear-document through (:5251-5254). So every
+// load-document, load-cached-document and clear-document through — the same routing
+// cancelDeferredMinimapViewportWork's own comment states. So every
 // bump is a document swap and no swap is missed — the two properties a supersession guard
 // needs and the two layoutReadyGeneration does not have. No existing counter already had
 // them: initialRenderPipelineGeneration and progressiveMinimapRefreshGeneration are each
@@ -3834,7 +3835,8 @@ function restoreCachedMinimapContent(): boolean {
     updateWidthHandlePositionForCurrentLayout();
     // DIAGNOSTIC boundary, block B. This frame callback is registered DURING
     // applyLoadDocument's synchronous burst and therefore AFTER the double rAF
-    // at loadDocument.ts:111-117, so it is the last callback of frame 1 for a
+    // in applyLoadDocument's notifyDocumentFirstPaint branch (loadDocument.ts —
+    // the mm-load-frame-1 / mm-load-frame-2 pair), so it is the last callback of frame 1 for a
     // cache restore. Paired with mm-load-frame-1 it bounds frame 1's callback
     // batch; the gap to mm-load-frame-2 is then unambiguously BETWEEN frames.
     // Emitted only on the taken path — a stale-generation frame stays silent,
