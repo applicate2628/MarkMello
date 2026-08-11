@@ -2076,6 +2076,7 @@
   var widthDragPerfStartMaxWidth = 0;
   var widthDragPerfLastMaxWidth = 0;
   var layoutReadyGeneration = 0;
+  var documentLoadGeneration = 0;
   var layoutReadyTimer;
   var postLayoutReadyWorkQueue = [];
   var lastPostedMinimapState = { hasPosted: false, visible: false, reservedWidth: 0 };
@@ -4411,6 +4412,10 @@
     if (!snapshot) {
       return false;
     }
+    const buildDecision = shouldBuildDetailedMinimapContent();
+    if (!buildDecision.allowed && !buildDecision.deferred) {
+      return false;
+    }
     ensureMinimap();
     const restored = restoreMinimapSnapshot(snapshot, { minimapContent, minimapViewport });
     if (!restored) {
@@ -4429,9 +4434,9 @@
       documentHeight: restored.documentHeight,
       nodeCount: restored.contentNodeCount
     });
-    const refreshGeneration = layoutReadyGeneration;
+    const restoreDocumentGeneration = documentLoadGeneration;
     window.requestAnimationFrame(() => {
-      if (refreshGeneration !== layoutReadyGeneration) {
+      if (restoreDocumentGeneration !== documentLoadGeneration) {
         return;
       }
       updateMinimapVisibility(true);
@@ -5676,6 +5681,7 @@
   function resetModuleGlobalsForLoadDocument() {
     setProgressiveAppendPending(false);
     settleDocumentWarmupWaiters();
+    ++documentLoadGeneration;
     ++initialRenderPipelineGeneration;
     ++progressiveMinimapRefreshGeneration;
     cancelDeferredMinimapContentRefresh(false);

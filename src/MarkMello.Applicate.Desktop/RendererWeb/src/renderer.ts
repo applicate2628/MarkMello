@@ -247,6 +247,25 @@ let widthDragPerfMaxApplyMs = 0;
 let widthDragPerfStartMaxWidth = 0;
 let widthDragPerfLastMaxWidth = 0;
 let layoutReadyGeneration = 0;
+// "Is the document this work was scheduled for still the document on screen?" — the ONLY
+// question this counter answers, and the reason it is not layoutReadyGeneration.
+//
+// layoutReadyGeneration is bumped from two places with two different meanings: the document
+// lifecycle owner (resetModuleGlobalsForLoadDocument) AND every scheduleLayoutReady. Read as
+// a supersession token it therefore reports a false positive on the load's own layout-ready
+// — the code already documents that failure twice, in renderMath's Phase B guard (:1014-1019,
+// "dead on every initial render") and in postCachedHeadings (:3957-3963, runtime: queued
+// gen 9 → fired at gen 10 → aborted). Both fixes moved OFF the counter rather than
+// re-deriving from it. Line numbers here are secondary: the two comments are named by their
+// owning function because anchors in this file drift.
+//
+// Sole writer: resetModuleGlobalsForLoadDocument, which loadDocument.ts routes every
+// load-document, load-cached-document and clear-document through (:5251-5254). So every
+// bump is a document swap and no swap is missed — the two properties a supersession guard
+// needs and the two layoutReadyGeneration does not have. No existing counter already had
+// them: initialRenderPipelineGeneration and progressiveMinimapRefreshGeneration are each
+// bumped by their own pipeline as well as by the owner, which is the same conflation.
+let documentLoadGeneration = 0;
 let layoutReadyTimer: number | undefined;
 let postLayoutReadyWorkQueue: Array<{ generation: number; work: () => void }> = [];
 let lastPostedMinimapState: PostedMinimapState = { hasPosted: false, visible: false, reservedWidth: 0 };
@@ -3724,10 +3743,53 @@ function postCachedMinimapState(state: PostedMinimapState): void {
   postHostMessage({ type: "minimap-state", visible, reservedWidth });
 }
 
+// THE ONE MOUNT THAT NEVER ASKED THE OWNER. Every other site that puts a clone into
+// minimapContent routes through shouldBuildDetailedMinimapContent — refreshMinimapContent,
+// ensureDetailedMinimapContentForVisiblePath, the reading-preferences phase B and the
+// minimap-policy message all ask it. This one adopted a snapshot unconditionally, so a
+// snapshot captured while the policy said yes was reinstated under a policy that now says
+// no. Measured on this tree before the guard existed: with a clone cached from document A
+// and minimapMode flipped to "off" while document B was on screen, restoring A mounted the
+// full clone AND posted `minimap-state {visible:true, reservedWidth:168}` — the host
+// reserving minimap width for a minimap the user had switched off.
+//
+// THE FRAME BELOW IS NOT THIS FIX, AND CANNOT BE. It re-asks the VISIBILITY policy
+// (updateMinimapVisibility -> shouldShowMinimap). It never re-asks the CONTENT decision,
+// so however reliably it is delivered — and its supersession token is a separate concern,
+// owned where that token is declared — the clone stays mounted and minimapSourceReady stays
+// true under a policy that forbids both. Content and visibility are two decisions; only one
+// of them had a second chance, and this is the other one. Nothing here may be justified by
+// that frame, and nothing there may be justified by this guard.
+//
+// WHY `!deferred` AND NOT BARE `!allowed`. The refusal has to be FINAL, not taken against
+// the contain-intrinsic-size estimate. On this path the estimate is guaranteed:
+// preserveCurrentProcessedDocument strips `mm-warmed` off every cached node before storing
+// it (:526) and UNREALIZED_BLOCK_SELECTOR (:3375) matches any top-level child without that
+// class, so isDocumentExtentUnrealized is true for every restore, and minimapSourceReady is
+// false (resetModuleGlobalsForLoadDocument runs first, from loadDocument.ts:84).
+// isMinimapRefusalProvisional therefore holds, and BOTH height refusals — not-scrollable
+// and auto-heavy — come back deferred. The cached fast path is consequently never dropped
+// for a height that has not been laid out yet; only the categorical reasons stop it. Of
+// those, host-prefs-missing and policy-missing cannot occur here (hasReceivedHostPreferences
+// and minimapPolicy are monotone once set, one writer each in applyReadingPreferences and
+// the minimap-policy message, and a snapshot can only exist if the build was once allowed),
+// which leaves exactly the two user settings this record is about: mode-off and chrome-off.
+//
+// Refusing by RETURNING FALSE rather than by clearing here is what keeps the owner single:
+// ensureChromeNodes's `!useCachedDocumentState || !restoreCachedMinimapContent()` branch —
+// this function's only call site — then calls refreshMinimapContent("A"), which applies the policy
+// synchronously — content clear, minimapSourceReady, minimapDocumentHeight and
+// updateMinimapVisibility(true) — so the restore lands in the same state a cold load under
+// the same policy would, in the same synchronous burst, waiting on no frame at all.
 function restoreCachedMinimapContent(): boolean {
   const snapshot = restoredCachedMinimapSnapshot;
   restoredCachedMinimapSnapshot = null;
   if (!snapshot) {
+    return false;
+  }
+
+  const buildDecision = shouldBuildDetailedMinimapContent();
+  if (!buildDecision.allowed && !buildDecision.deferred) {
     return false;
   }
 
@@ -3751,9 +3813,19 @@ function restoreCachedMinimapContent(): boolean {
     nodeCount: restored.contentNodeCount,
   });
 
-  const refreshGeneration = layoutReadyGeneration;
+  // Keyed on the DOCUMENT, not on layout-ready. What this frame must not do is write chrome
+  // state for a document that has since been replaced; a layout-ready scheduled for THIS
+  // document is not that, and gating on layoutReadyGeneration made it that. The strand is
+  // reachable on this exact path: a cached fragment still holding unrendered math sends
+  // completeCachedDocumentLoad into runLoadDocumentInitialRenderPipeline, whose
+  // initialVisibleReady resolves in a microtask and schedules layout-ready before this frame
+  // is ever delivered — so the correction below aborted against its own restore. The new
+  // token aborts on a strict SUBSET of what the old one aborted on, and the removed subset is
+  // exactly the self-supersession case, so nothing that used to be cancelled now survives
+  // except this load's own correction.
+  const restoreDocumentGeneration = documentLoadGeneration;
   window.requestAnimationFrame(() => {
-    if (refreshGeneration !== layoutReadyGeneration) {
+    if (restoreDocumentGeneration !== documentLoadGeneration) {
       return;
     }
 
@@ -5679,6 +5751,10 @@ function applyModeSettleProbePreferences(message: Extract<HostMessage, { type: "
 function resetModuleGlobalsForLoadDocument(): void {
   setProgressiveAppendPending(false);
   settleDocumentWarmupWaiters();
+  // The document swap itself. Sole write site of documentLoadGeneration — see its
+  // declaration for why deferred per-document work keys off it rather than off a counter
+  // that a pipeline can also move.
+  ++documentLoadGeneration;
   ++initialRenderPipelineGeneration;
   ++progressiveMinimapRefreshGeneration;
   cancelDeferredMinimapContentRefresh(false);
