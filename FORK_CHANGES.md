@@ -69,6 +69,33 @@ This fork keeps upstream MarkMello source files unchanged. Fork-specific behavio
   - **`layout-ready` does not mean the document has settled.** It means the *initially visible* math reached a terminal state **or a 1200 ms timeout expired**, fonts were awaited for at most 250 ms, and two frames were awaited or a 120 ms fallback fired. Mermaid and syntax highlighting are explicitly deferred past it — for documents that contain them the host holds the reveal separately, on `post-ready-enhancements-complete`; for documents that do not, the reveal happens on `layout-ready` alone.
 - The document body's own hide is the host's shield, so the minimap's cloned `.mm-document` subtree is unaffected either way; the clone always renders at full opacity inside the minimap container.
 
+## Release Scope (v0.3.34-applicate)
+
+- **Closing the window during the first seconds after launch no longer kills the application.** It did not
+  merely close badly — it died by unhandled exception, so nothing that normally runs on shutdown ran. The cause
+  was that the opaque cover raised over the document during startup could be destroyed while it was still
+  being shown: a close already waiting for the main window got delivered from inside that very operation, the
+  main window tore down, and the cover went with it — and then the half-finished operation carried on using a
+  window that no longer existed. The cover now refuses to be destroyed while it is being shown, and carries the
+  refused close out the moment it is safe to. Measured on the same test that reproduced the crash 12 times out
+  of 12: none.
+- **The minimap no longer fails to appear when a large document is opened.** On roughly one cold start in
+  three, the small picture of the document simply never showed up, and only appeared after nudging the width
+  handle. The application decides whether a document is long enough to need a minimap — and it was asking that
+  question in the wrong instant, while the document was still folded up and reported itself as barely taller
+  than the window. The answer came back "nothing to scroll", and nothing ever asked again. The correct height
+  arrived a fraction of a second later and was even noticed, but there was no path from noticing it to
+  rebuilding the picture. There is now. Measured: absent in 6 of 10 launches before, 0 of 10 after.
+
+**Honest limits.** Both fixes were measured in a development build on one machine, and the minimap measurement
+used one large document with the minimap setting on. The startup crash also has two neighbours that are NOT
+fixed here: a third startup fault that only appears on a heavily loaded machine, and a path where the window
+is closed by Windows itself while shutting down, which no test can currently produce. Both are recorded.
+
+**Also known and not fixed:** the minimap's decision still reads a document height without any guarantee that
+the height has settled. This release adds a way to recover when that goes wrong; it does not stop it going
+wrong. That is filed separately.
+
 ## Release Scope (v0.3.33-applicate)
 
 - **Opening a document no longer shows the text re-flow.** This is the longest-standing complaint about this application, and until now nobody had found its cause — three earlier investigations reached conclusions that had to be withdrawn. The mechanism turned out to be that the document was **laid out at one width and then shown at another**: the browser view is parked at a placeholder size while the document is being built, the panel holding it is deliberately hidden during that time, and a hidden panel is never measured — so the real width never reached the view before the document appeared. What you saw was the page being re-wrapped to the correct width immediately after it became visible: a clause jumping up to join the line above it, a three-line list item becoming two, a section that ended in blank page suddenly continuing. The application now settles on the final width before building the document, and follows it if the layout changes — for example when the table of contents opens partway through startup.
