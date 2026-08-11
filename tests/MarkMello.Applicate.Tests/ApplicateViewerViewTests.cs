@@ -799,36 +799,475 @@ public sealed class ApplicateViewerViewTests
         }, CancellationToken.None);
     }
 
+    // Signature is (requested, persisted, available) -- the ceiling is now an
+    // INPUT to the decision rather than something inferred from the clamp's
+    // output, so every row states the window it is judged in. 724 is the
+    // harness ceiling (see the arithmetic below).
     [Theory]
-    // Nothing was truncated -- the user chose this width, it persists.
-    [InlineData(620, 620, 700, true)]
-    [InlineData(620, 620, 500, true)]
-    // Ceiling truncated the request and the write would LOWER a larger stated
-    // preference: suppressed. This is the defect.
-    [InlineData(3990, 724, 4000, false)]
-    [InlineData(725, 724, 4000, false)]
-    // Ceiling truncated the request but the write RAISES the stored width:
-    // nothing stated is lost, so it still persists (only-forward).
-    [InlineData(3990, 724, 500, true)]
-    [InlineData(3990, 724, 724, true)]
-    // Floor truncated the request: the column really is at the floor, the user
-    // pulled it there, and it persists exactly as it did before the guard.
-    [InlineData(100, 320, 4000, true)]
-    // Non-finite request or outcome falls to the fail-closed side.
-    [InlineData(double.NaN, 724, 4000, false)]
-    [InlineData(3990, double.NaN, 4000, false)]
+    // Both conditions hold: the request fits the window AND the stated width
+    // fits it, so the gesture's frame was honest. Persists.
+    [InlineData(620, 700, 724, true)]
+    [InlineData(620, 500, 724, true)]
+    // SPLIT from the row above. The pre-2026-08-12 table carried
+    // (requested 620, applied 620, persisted 700, true) and never pinned the
+    // ceiling at all -- "applied == requested" was compatible with any window
+    // wide enough. Pin it, and the same two widths give opposite verdicts:
+    // at a ceiling of 650 the stated 700 is latched, the handle is drawn 25 px
+    // in from where the gesture believes it is, and nothing produced there is
+    // an expression of intent.
+    [InlineData(620, 700, 650, false)]
+    // The request is above the ceiling: a width the screen could not show, and
+    // storing it would lower (first row) or raise (second) a stated preference
+    // into a state the handle cannot drag back out of. Suppressed.
+    [InlineData(3990, 4000, 724, false)]
+    [InlineData(725, 4000, 724, false)]
+    // FLIPPED 2026-08-12, and FORCED -- not a judgement call. Both rows used to
+    // read `true` under the "only-forward raising" policy: a ceiling-limited
+    // drag was allowed to commit whenever the write RAISED the stored width.
+    // That policy stored a value derived from THIS window's ceiling, which is
+    // exactly what AWideningDragAtAFractionalCeilingDoesNotManufactureAConstraint
+    // forbids. The oracle and the old rows cannot both stand; the rows lose.
+    [InlineData(3990, 500, 724, false)]
+    [InlineData(3990, 724, 724, false)]
+    // FLIPPED 2026-08-12, and this one is a FREE CHOICE -- no oracle forced it.
+    // It used to read `true` because the floor is a domain constant and the
+    // resulting number therefore looked like something a user could mean. That
+    // was fitting the policy to the number. In the latched state (stated 4000,
+    // ceiling 724) the dishonest thing is the FRAME, not one particular value:
+    // the gesture starts at 4000, the handle is drawn at 724, and the dead zone
+    // is (4000-724)/2 = 1638 px. No width produced through that frame expresses
+    // an intention, and "except the floor" is not a principled exemption from
+    // it. The capability is not lost -- see the (200, 500, 724, true) row, where
+    // the frame is honest and the floor pull still commits -- and in the latched
+    // state the floor is only reachable by leftward travel a single monitor
+    // cannot supply anyway.
+    [InlineData(100, 4000, 724, false)]
+    // The floor pull WHERE IT IS REACHABLE. Stated 500 fits the 724 window, so
+    // the handle is exactly where the gesture thinks it is; pulling past the
+    // narrow end is then a real choice and persists.
+    [InlineData(200, 500, 724, true)]
+    // The kill that destroyed the previous design. Stated 500 is UNDER the
+    // ceiling, so nothing is latched -- yet the raw deltaX reaches the host
+    // unclamped, and +1107 px of travel asks for 2714 while the column sat at
+    // 724 the whole time. Storing that would put the stated width above the
+    // ceiling, and every subsequent gesture would be suppressed: the handle
+    // dies permanently. The first conjunct is the only thing that stops it.
+    [InlineData(2714, 500, 724, false)]
+    // Boundary on P <= A: the stated width is exactly the ceiling. Nothing is
+    // latched, the dead zone is zero, so the gesture is honest.
+    [InlineData(700, 724, 724, true)]
+    // Boundary on R <= A: the request is exactly the ceiling. The screen can
+    // show it, so it is a width the user could have meant.
+    [InlineData(724, 500, 724, true)]
+    // Non-finite inputs fall to the fail-closed side. NEITHER of these two rows
+    // guards double.IsFinite any more: NaN <= 724 is already false, so the
+    // comparisons suppress on their own. Only the negative-infinity row below
+    // does -- see its comment.
+    [InlineData(double.NaN, 4000, 724, false)]
+    [InlineData(3990, double.NaN, 724, false)]
+    // THE ONLY ROW THAT GUARDS double.IsFinite. Negative infinity is the one
+    // input where R <= A is TRUE and both conjuncts would therefore pass, so
+    // without the finiteness check a non-finite delta would reach the setter
+    // and silently store the persistable floor.
+    [InlineData(double.NegativeInfinity, 500, 724, false)]
     public void ShouldPersistWidthDragSeparatesAChosenWidthFromAnImposedOne(
         double requestedContentWidth,
-        double appliedContentWidth,
         double persistedContentWidth,
+        double availableContentWidth,
         bool expectedPersist)
     {
         Assert.Equal(
             expectedPersist,
             ApplicateViewerView.ShouldPersistWidthDrag(
                 requestedContentWidth,
-                appliedContentWidth,
-                persistedContentWidth));
+                persistedContentWidth,
+                availableContentWidth));
+    }
+
+    // ---- Width-drag commit policy: past the dead zone ------------------------------
+    // bugs/2026-08-08-a-width-drag-overwrites-the-configured-content-width-with-its-
+    // clamped-value.md, "## STILL LIVE AT HEAD". The three tests above only ever pull
+    // ONE pixel at a clamped configuration, which is inside the dead zone the
+    // unclamped drag origin creates. These two walk the gesture across the dead-zone
+    // boundary -- the point where the OLD predicate's first disjunct turned true
+    // again and let the destructive write through.
+    //
+    // Arithmetic at the harness constants (re-derived, not taken from the record):
+    // available = max(320, 900 - 0 - 144 - 32) = 724; requested = 4000 + deltaX * 2.
+    //   deltaX = -1600 -> requested 800 > 724 -> the request itself is a width this
+    //                     window cannot show, so R <= A refuses it.
+    //   deltaX = -1700 -> requested 600 <= 724, so R <= A is satisfied and the OLD
+    //                     predicate committed 600 over 4000. P <= A is what refuses
+    //                     it now: the stated 4000 is latched against a 724 ceiling,
+    //                     so this gesture opened with a (4000-724)/2 = 1638 px dead
+    //                     zone and its 100 px of further travel is not a statement
+    //                     about width at all.
+    // Both assert the same CORRECT behaviour: a gesture whose frame the viewport had
+    // already falsified must not consume the stated preference, and crossing below
+    // the ceiling does not make that frame retroactively honest.
+
+    private const double WidthDragDeadZoneDeltaX = -1600;
+    private const double WidthDragPastDeadZoneDeltaX = -1700;
+
+    [Fact]
+    public async Task WidthDragInsideTheDeadZoneLeavesTheConfiguredWidthIntact()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 4000;
+            var (view, viewModel, availableContentWidth) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                var requested = ApplicateViewerView.CalculateWidthDragContentWidth(
+                    ConfiguredContentWidth,
+                    WidthDragDeadZoneDeltaX);
+
+                // Precondition: this delta must still be INSIDE the dead zone, i.e.
+                // the request must remain above what the viewport can give. If it
+                // were not, this test would be the crossing case wearing the wrong
+                // name.
+                Assert.True(
+                    requested > availableContentWidth,
+                    $"requested={requested} must stay above available={availableContentWidth}, "
+                    + "or this is no longer the dead-zone case.");
+
+                RaiseWidthDrag(view, deltaX: WidthDragDeadZoneDeltaX);
+
+                Assert.Equal(ConfiguredContentWidth, viewModel.ContentWidthSetting);
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task WidthDragPastTheDeadZoneMustNotDestroyTheConfiguredWidth()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 4000;
+            var (view, viewModel, availableContentWidth) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                var requested = ApplicateViewerView.CalculateWidthDragContentWidth(
+                    ConfiguredContentWidth,
+                    WidthDragPastDeadZoneDeltaX);
+
+                // Preconditions that make this the crossing case and nothing else:
+                // the viewport still cannot honour the configured width (so the
+                // handle was drawn at the ceiling and the gesture began 3276 px away
+                // from where the user sees it), yet 100 px of further travel has
+                // taken the request BELOW that ceiling.
+                Assert.True(
+                    availableContentWidth < ConfiguredContentWidth,
+                    $"available={availableContentWidth} must be short of {ConfiguredContentWidth}, "
+                    + "or there is no dead zone to cross.");
+                Assert.True(
+                    requested < availableContentWidth,
+                    $"requested={requested} must have crossed below available="
+                    + $"{availableContentWidth}, or the dead zone was never left.");
+                Assert.True(
+                    requested > ApplicateViewerView.MinManualContentWidth,
+                    "The crossing width must stay above the resizer floor, or the floor "
+                    + "decides the outcome instead of the ceiling policy.");
+
+                RaiseWidthDrag(view, deltaX: WidthDragPastDeadZoneDeltaX);
+
+                // The gesture asked for 600 while the column it started from was
+                // pinned at 724 by a viewport too narrow for the stated 4000. The
+                // user never expressed 600 as a replacement for 4000; he expressed
+                // 100 px of travel past a boundary he cannot see. The stated
+                // preference must survive it.
+                Assert.Equal(ConfiguredContentWidth, viewModel.ContentWidthSetting);
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    // ---- Width-drag commit policy: the UNLATCHED outward gesture --------------------
+    // decisions/2026-08-11-the-width-preference-cannot-hold-two-quantities.md, design 4.
+    // This is the quadrant nobody examined until the fifth design, and it is the ONLY
+    // end-to-end guard on ShouldPersistWidthDrag's `R <= A` conjunct
+    // (ApplicateViewerView.cs:938). Delete that conjunct and the code reverts to the
+    // refuted design 4 -- which passes BOTH of the other two oracles
+    // (WidthDragPastTheDeadZoneMustNotDestroyTheConfiguredWidth and
+    // AWideningDragAtAFractionalCeilingDoesNotManufactureAConstraint), because in
+    // design 4's failing case the stated width is UNDER the ceiling and the
+    // ceiling-fossil oracle never fires. That coverage hole is exactly what let the
+    // dead design through review, so this test is not optional decoration.
+    //
+    // The trap it pins: nothing is latched (stated 500 < ceiling 724), the handle's
+    // PICTURE clamps at the viewport edge, but the raw deltaX reaches the host
+    // unclamped. +1107 px of travel asks for 500 + 2214 = 2714 while the column sat at
+    // 724 for the whole gesture. Store 2714 and the stated width is now ABOVE the
+    // ceiling: the next gesture starts from 2714, its maximum leftward travel is
+    // bounded by the physical screen, the request never falls back under 724, and
+    // every subsequent gesture is suppressed. The handle is dead permanently.
+    private const double WidthDragUnlatchedOutwardDeltaX = 1107;
+
+    [Fact]
+    public async Task AnOutwardWidthDragCannotStoreAWidthThisWindowCannotExpress()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 500;
+            var (view, viewModel, availableContentWidth) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                var requested = ApplicateViewerView.CalculateWidthDragContentWidth(
+                    ConfiguredContentWidth,
+                    WidthDragUnlatchedOutwardDeltaX);
+
+                // Preconditions, stated explicitly because they are what make this
+                // quadrant distinct from every other test in this file. UNLATCHED:
+                // the window can already express the stated width, so there is no
+                // dead zone and the P <= A conjunct is satisfied -- it cannot be
+                // what saves this case. OVERSHOOT: the gesture nevertheless asks for
+                // a width the window cannot show.
+                Assert.True(
+                    ConfiguredContentWidth < availableContentWidth,
+                    $"configured={ConfiguredContentWidth} must sit BELOW available="
+                    + $"{availableContentWidth}, or this is the latched case and the second "
+                    + "conjunct would decide it instead.");
+                Assert.True(
+                    requested > availableContentWidth,
+                    $"requested={requested} must exceed available={availableContentWidth}, "
+                    + "or the gesture never overshoots and there is nothing to refuse.");
+
+                RaiseWidthDrag(view, deltaX: WidthDragUnlatchedOutwardDeltaX);
+
+                Assert.Equal(ConfiguredContentWidth, viewModel.ContentWidthSetting);
+
+                // The invariant, asserted as an invariant and not just as a number:
+                // a drag cannot store a width this window cannot express. Stated
+                // separately from the equality above because it is the property that
+                // has to survive future changes to the commit value, and the equality
+                // alone would go green on a fix that merely happened to pick 500.
+                Assert.True(
+                    viewModel.ContentWidthSetting <= availableContentWidth,
+                    $"stored={viewModel.ContentWidthSetting} exceeds available="
+                    + $"{availableContentWidth}. A drag cannot store a width this window "
+                    + "cannot express: once it does, the handle starts every later gesture "
+                    + "from a number off the screen and can never come back under the "
+                    + "ceiling, so the resizer is dead for good.");
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    // ---- Width disclosure: a fractional ceiling round trip --------------------------
+    // bugs/2026-08-11-the-width-disclosure-can-state-a-permanently-false-claim.md.
+    // A configured width BELOW the live ceiling plus an outward drag used to commit
+    // through the OLD predicate's second disjunct (the "only-forward raising" escape,
+    // deleted 2026-08-12), and ContentWidthSetting rounded the fractional ceiling UP
+    // to an int. The next layout could then only deliver the unrounded ceiling, which
+    // is strictly less than the value just stored. R <= A is what refuses it now: the
+    // outward request is above the ceiling, so no ceiling-derived number ever reaches
+    // the preference.
+    //
+    // The fractional ceiling comes from the minimap reservation, which is the one
+    // input on this path that is a raw renderer-reported double: TryReadMinimapState
+    // (ApplicateWebMarkdownDocumentView.cs:4353-4364) range-checks it and does not
+    // round it. Host bounds cannot supply the fraction here -- Avalonia layout
+    // rounding snaps Bounds.Width to whole pixels at the headless scale of 1.
+    private const double FractionalMinimapReservedWidth = 168.2;
+
+    [Fact]
+    public async Task AWideningDragAtAFractionalCeilingDoesNotManufactureAConstraint()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 500;
+            const double OutwardDeltaX = 1000;
+            var (view, viewModel, _) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                RaiseMinimapState(view, visible: true, reservedWidth: FractionalMinimapReservedWidth);
+
+                var ceiling = ApplicateViewerView.CalculateAvailableContentWidth(
+                    view.Bounds.Width,
+                    FractionalMinimapReservedWidth,
+                    ReadingLayoutMetrics.DocumentHorizontalPadding,
+                    useWebRenderer: true);
+
+                // Preconditions. Both are the record's own: the ceiling must carry a
+                // fractional part that rounds UP, and the configured width must sit
+                // BELOW it -- so nothing stated is at risk and the commit is the
+                // deliberate only-forward one, not the destructive one.
+                Assert.True(
+                    ceiling - Math.Floor(ceiling) >= 0.5,
+                    $"ceiling={ceiling} must round up, or the manufactured gap cannot appear.");
+                Assert.True(
+                    ConfiguredContentWidth < ceiling,
+                    $"configured={ConfiguredContentWidth} must be below ceiling={ceiling}, "
+                    + "or this is the truncating case rather than the widening one.");
+
+                RaiseWidthDrag(view, deltaX: OutwardDeltaX);
+
+                // What ApplyColumnWidth would publish on the next pass, taken from
+                // the same private computation its own `visibleContentWidth` local
+                // comes from (ApplyColumnWidth, ApplicateViewerView.cs:1009-1010).
+                // The harness has no shared host, so the guarded write in the same
+                // method (ApplicateViewerView.cs:1048) never runs and the value has
+                // to be read from the producer rather than observed on the way past.
+                var delivered = ReadClampedContentWidth(view, viewModel);
+
+                // The claim under test is that the shortfall is STABLE, not a
+                // one-pass rounding blip. A second layout pass at the same geometry
+                // must therefore deliver the same number: the clamp is a pure
+                // function of bounds, reservation and the stored width, and the
+                // commit changed only the last of those -- upward.
+                view.Measure(new Size(WidthDragHostWidth, WidthDragHostHeight));
+                view.Arrange(new Rect(0, 0, WidthDragHostWidth, WidthDragHostHeight));
+                Assert.Equal(delivered, ReadClampedContentWidth(view, viewModel));
+
+                viewModel.DeliveredContentWidth = delivered;
+
+                // WHY THIS ASSERTION AND NOT `Assert.False(IsContentWidthConstrained)`.
+                //
+                // This test asserted exactly that until 2026-08-11, and it was
+                // INVERTED. `IsContentWidthConstrained == false` is algebraically
+                // equivalent to "the stored width is at most the ceiling", so it
+                // admitted only two implementations: keep a ceiling-derived value in
+                // the preference -- which IS the defect -- or make the outward gesture
+                // a no-op, which is backward (the column would snap back on release,
+                // and it does not do that today). It also went GREEN on the workaround
+                // of rounding the ceiling DOWN instead of up, while a viewport
+                // measurement still sat in the preference slot. A test that passes the
+                // workaround and fails the correct fix would have steered the next
+                // implementer into the workaround.
+                //
+                // The defect is narrower than the hint text and is design-neutral: the
+                // application stored a number it derived from THIS window's ceiling.
+                // Widening the window is what exposes it -- a stated width survives the
+                // widening, a fossil of the old viewport does not.
+                const double WidenedHostWidth = WidthDragHostWidth * 8;
+                view.Measure(new Size(WidenedHostWidth, WidthDragHostHeight));
+                view.Arrange(new Rect(0, 0, WidenedHostWidth, WidthDragHostHeight));
+                var deliveredAfterWidening = ReadClampedContentWidth(view, viewModel);
+
+                Assert.False(
+                    Math.Abs(deliveredAfterWidening - ceiling) < 1.0,
+                    $"stored={viewModel.ContentWidthSetting} still delivers "
+                    + $"{deliveredAfterWidening} at a window {WidenedHostWidth} wide, which is the "
+                    + $"ceiling {ceiling} of the NARROW window it was dragged in. The application "
+                    + "stored its own measurement of one window as the user's stated preference, so "
+                    + "the preference is now a fossil of a viewport rather than an intention. Any "
+                    + "correct fix stores either the width the gesture asked for or nothing at all; "
+                    + "both survive this widening. Rounding the ceiling down instead of up does not.");
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    // Pins the COMMIT VALUE, which the tests above cannot: every one of them uses
+    // whole-pixel arithmetic, where "commit the request" and any monotone rounding of
+    // it produce the same integer. FinishWidthHandleDrag (ApplicateViewerView.cs:806)
+    // hands ContentWidthSetting the raw request and nothing else -- the setter
+    // (MainWindowViewModel.cs:557) owns the round-to-1px, and a second opinion about
+    // rounding on the drag path would be a second place the stored number could
+    // diverge from the one the gate approved.
+    //
+    // Arithmetic, all inside the honest frame so the gate is not what is under test:
+    // ceiling = max(320, 900 - 168.2 - 144 - 32) = 555.8; stated 500 <= 555.8 and
+    // requested = 500 + 27.3 * 2 = 554.6 <= 555.8, so ShouldPersistWidthDrag returns
+    // true and the commit runs. The setter rounds 554.6 away from zero to 555.
+    // Math.Floor on the drag path would store 554 instead, and that one-pixel loss is
+    // the whole detectable difference.
+    private const double WidthDragFractionalOutwardDeltaX = 27.3;
+
+    [Fact]
+    public async Task AWidthDragCommitsTheRequestItselfRatherThanARoundedDownCopy()
+    {
+        var session = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await session.Dispatch(() =>
+        {
+            const double ConfiguredContentWidth = 500;
+            const double ExpectedStoredContentWidth = 555;
+            var (view, viewModel, _) = CreateWidthDragHarness(ConfiguredContentWidth);
+            try
+            {
+                RaiseMinimapState(view, visible: true, reservedWidth: FractionalMinimapReservedWidth);
+
+                var ceiling = ApplicateViewerView.CalculateAvailableContentWidth(
+                    view.Bounds.Width,
+                    FractionalMinimapReservedWidth,
+                    ReadingLayoutMetrics.DocumentHorizontalPadding,
+                    useWebRenderer: true);
+                var requested = ApplicateViewerView.CalculateWidthDragContentWidth(
+                    ConfiguredContentWidth,
+                    WidthDragFractionalOutwardDeltaX);
+
+                // Preconditions. Both conjuncts of the gate must hold, so that what
+                // this test measures is the commit VALUE and not the decision; and
+                // the request must carry a fractional part that rounds UP, or
+                // rounding and flooring are indistinguishable.
+                Assert.True(
+                    ConfiguredContentWidth <= ceiling && requested <= ceiling,
+                    $"configured={ConfiguredContentWidth} and requested={requested} must both "
+                    + $"fit ceiling={ceiling}, or the gate suppresses and nothing is committed.");
+                Assert.True(
+                    requested - Math.Floor(requested) >= 0.5,
+                    $"requested={requested} must round UP, or Math.Floor on the commit path "
+                    + "would be undetectable.");
+
+                RaiseWidthDrag(view, deltaX: WidthDragFractionalOutwardDeltaX);
+
+                Assert.Equal(ExpectedStoredContentWidth, viewModel.ContentWidthSetting);
+            }
+            finally
+            {
+                view.Dispose();
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Reproduces <c>ApplyColumnWidth</c>'s own
+    /// <c>ClampManualContentWidth(_manualContentWidth ?? ContentWidthSetting)</c>
+    /// (ApplyColumnWidth, ApplicateViewerView.cs:1009-1010) against the view's live
+    /// state, so the delivered width under test is the producer's number and not a
+    /// second copy of the clamp policy written in the test.
+    /// </summary>
+    private static double ReadClampedContentWidth(ApplicateViewerView view, MainWindowViewModel viewModel)
+    {
+        var manualField = typeof(ApplicateViewerView).GetField(
+            "_manualContentWidth",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var clamp = typeof(ApplicateViewerView).GetMethod(
+            "ClampManualContentWidth",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        var desired = (double?)manualField.GetValue(view) ?? viewModel.ContentWidthSetting;
+        return (double)clamp.Invoke(view, [desired])!;
+    }
+
+    /// <summary>
+    /// Delivers one renderer minimap-state report through the viewer's real
+    /// handler, the same way <see cref="RaiseWidthDrag"/> delivers a gesture.
+    /// </summary>
+    private static void RaiseMinimapState(ApplicateViewerView view, bool visible, double reservedWidth)
+    {
+        var handler = typeof(ApplicateViewerView).GetMethod(
+            "OnHostMinimapStateChanged",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        handler.Invoke(view, [null, new ApplicateWebMinimapStateEventArgs(visible, reservedWidth)]);
     }
 
     /// <summary>

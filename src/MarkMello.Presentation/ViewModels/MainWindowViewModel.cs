@@ -788,13 +788,23 @@ public partial class MainWindowViewModel : ObservableObject
     /// </summary>
     /// <remarks>
     /// The discriminator is "the viewport can give LESS than was asked for" —
-    /// deliberately the same shape as ApplicateViewerView.ShouldPersistWidthDrag,
-    /// so the panel and the width handle tell one story about one setting rather
-    /// than two. The clamp has two ends and only one of them is an imposition:
-    /// the ceiling is the viewport overruling a stated preference, while the floor
-    /// (MinContentWidth) is a width the user can actually ask for and get. Since
-    /// the layout floor and <see cref="ReadingPreferences.MinContentWidth"/> are
-    /// the same number (ApplicateDocumentLayout.MinManualContentWidth = 320.0,
+    /// which is now exactly the NEGATION of the second conjunct of
+    /// ApplicateViewerView.ShouldPersistWidthDrag (ApplicateViewerView.cs:938).
+    /// Where the ceiling binds, the delivered width IS that ceiling and the
+    /// configured width IS its stated preference, so this predicate is true on
+    /// precisely the states where that conjunct refuses a drag commit: the panel
+    /// and the width handle tell one story about one setting rather than two.
+    /// The clamp has two ends and only one of them is an imposition: the ceiling
+    /// is the viewport overruling a stated preference, while the floor
+    /// (MinContentWidth) is a width the user can actually ask for and get
+    /// <i>through this panel</i> — a preset or the width entry stores 320 and
+    /// the layout delivers 320, so no claim of constraint is owed. That last
+    /// clause is scoped to the panel deliberately and no longer describes the
+    /// drag path: in the latched state (stated width above the ceiling) the
+    /// handle's whole coordinate frame is dishonest, so ShouldPersistWidthDrag
+    /// now refuses every width a gesture produces there, the floor included.
+    /// Since the layout floor and <see cref="ReadingPreferences.MinContentWidth"/>
+    /// are the same number (ApplicateDocumentLayout.MinManualContentWidth = 320.0,
     /// MinContentWidth = 320), a delivered width at or above that floor can only
     /// fall short of the configured width by truncation, never by flooring.
     /// <para>Fail-closed on every degenerate input, because the costly error here

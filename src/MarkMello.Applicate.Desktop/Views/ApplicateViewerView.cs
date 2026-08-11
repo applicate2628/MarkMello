@@ -818,17 +818,40 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
         // ...unless the viewport, not the user, produced this width -- see
         // ShouldPersistWidthDrag (bug 2026-08-08, width drag overwrites the
         // configured content width with its clamped value).
-        if (_viewModel is null || _manualContentWidth is not { } draggedWidth)
+        if (_viewModel is null || _manualContentWidth is null)
         {
             return;
         }
 
+        // The ceiling is read HERE, at End, and is deliberately not frozen at
+        // gesture Start. A ceiling that NARROWED mid-gesture must bind (the
+        // request the user let go of is no longer expressible), and a ceiling
+        // that WIDENED mid-gesture must bind too (a width he watched the column
+        // land on must not be suppressed against a stale, smaller number).
+        // Same inputs as ClampManualContentWidth (ApplicateViewerView.cs:1126),
+        // so this is the very ceiling that produced the picture on screen --
+        // see the invariant stated at the call site,
+        // OnHostWidthDragRequested (ApplicateViewerView.cs:1222).
+        var availableContentWidth = CalculateAvailableContentWidth(
+            Bounds.Width,
+            _webMinimapReservedWidth,
+            _documentHorizontalPadding,
+            useWebRenderer: true);
+
         if (ShouldPersistWidthDrag(
             requestedContentWidth: _widthDragRequestedContentWidth,
-            appliedContentWidth: draggedWidth,
-            persistedContentWidth: _viewModel.ContentWidthSetting))
+            persistedContentWidth: _viewModel.ContentWidthSetting,
+            availableContentWidth: availableContentWidth))
         {
-            _viewModel.ContentWidthSetting = draggedWidth;
+            // The REQUEST, not the clamp output _manualContentWidth. Where the
+            // gate says yes, requested <= available, so ClampManualContentWidth
+            // (ApplicateViewerView.cs:1126) returned the request unchanged and
+            // the two are the SAME NUMBER. Committing the request makes that an
+            // identity by construction rather than a coincidence, which is what
+            // leaves the design ONE degree of freedom -- the gate -- instead of
+            // two. A commit value that can only ever equal the request is not a
+            // place a future bug can hide.
+            _viewModel.ContentWidthSetting = _widthDragRequestedContentWidth;
             return;
         }
 
@@ -838,55 +861,87 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
         // until the next restart (SyncFromViewModel cannot re-seed it here --
         // ContentWidthSetting did not change, so no PropertyChanged fires).
         //
-        // No re-apply is needed and none is done: this branch is only reached
-        // when the ceiling truncated the request AND the persisted width is
-        // larger than the truncated result, so the result IS the ceiling and
-        // ClampManualContentWidth maps both values to it. The column is already
-        // at the width ApplyWidthDragDelta just laid out.
+        // The re-apply below is REQUIRED. The justification that used to stand
+        // here -- "this branch is only reached when the ceiling truncated the
+        // request, so the result IS the ceiling and ClampManualContentWidth
+        // maps both values to it" -- is FALSE under the gate above. The second
+        // conjunct suppresses gestures whose request the ceiling did NOT
+        // truncate (requested 600 against a ceiling of 724 while 4000 is
+        // stated), and there ApplyWidthDragDelta (ApplicateViewerView.cs:946)
+        // has already laid the column out at 600. Restoring the working value
+        // without re-applying it would leave the layout showing a width the
+        // working value no longer names.
         _manualContentWidth = _viewModel.ContentWidthSetting;
+        ApplyColumnWidth();
     }
 
     /// <summary>
-    /// Drag-commit policy: does the width this gesture produced represent a
-    /// width the USER chose, or one the viewport chose for him?
+    /// Drag-commit policy: may this gesture's width replace the stated
+    /// preference? Yes only when the stored width would be one THIS window can
+    /// express, produced by a gesture whose coordinate system was honest.
     /// </summary>
     /// <param name="requestedContentWidth">
-    /// What the gesture asked for, before <c>ClampManualContentWidth</c>.
-    /// </param>
-    /// <param name="appliedContentWidth">
-    /// What the clamp allowed, i.e. the width actually laid out.
+    /// What the gesture asked for, before the clamp --
+    /// <c>CalculateWidthDragContentWidth</c> (ApplicateViewerView.cs:1123).
     /// </param>
     /// <param name="persistedContentWidth">
     /// The stated preference currently in <c>ReadingPreferences.ContentWidth</c>.
     /// </param>
+    /// <param name="availableContentWidth">
+    /// The ceiling this window can express, from
+    /// <c>CalculateAvailableContentWidth</c> (ApplicateViewerView.cs:1173), read
+    /// at gesture End by <c>FinishWidthHandleDrag</c> (ApplicateViewerView.cs:806).
+    /// </param>
     /// <remarks>
-    /// The discriminator is "did the drag deliver LESS than it asked for", not
-    /// "was the clamp active". The clamp has two ends and they mean opposite
-    /// things:
+    /// The two conjuncts are TWO INDEPENDENT HONESTY CONDITIONS, not one policy
+    /// written twice. Each rules out a different way a stored width can be a lie:
     /// <list type="bullet">
-    /// <item>Ceiling (<c>applied &lt; requested</c>): the user pulled toward or
-    /// past the edge of the viewport and the column did not follow. The result
-    /// is imposed and INVISIBLE as a choice -- committing it would silently
-    /// replace a larger stated preference the drag has no way to express.</item>
-    /// <item>Floor (<c>applied &gt; requested</c>): the user pulled past the
-    /// narrow end and the column stopped at MinManualContentWidth. That result
-    /// is visible, is as close to the request as the resizer can get, and IS the
-    /// user's choice -- it commits, exactly as before.</item>
+    /// <item><c>R &lt;= A</c> -- <b>the value is one the screen could actually
+    /// show.</b> Above the ceiling the column cannot follow, so the number is
+    /// either a fossil of this window's measurement or a width the user never
+    /// saw. Neither is an intention, and either one stored here becomes a state
+    /// the handle cannot drag back out of.</item>
+    /// <item><c>P &lt;= A</c> -- <b>the gesture's coordinate system was
+    /// honest.</b> The gesture starts from the STATED width while the handle is
+    /// drawn at the ceiling, so it opens with a dead zone of
+    /// <c>(P - A) / 2</c> px of travel. This conjunct is exactly the statement
+    /// that the dead zone is zero: the handle is where the gesture thinks it is,
+    /// and travel means what it looks like. When it is violated the FRAME is
+    /// dishonest -- not one particular value -- so NO width the gesture produces
+    /// there expresses an intention, the resizer floor included.</item>
     /// </list>
-    /// The second conjunct keeps the change only-forward: a ceiling-limited drag
-    /// that would RAISE the stored width still commits, because nothing stated is
-    /// lost. Only a lowering write is suppressed.
-    /// <para>Written with <c>&gt;=</c> / <c>&lt;=</c> so the predicate is total
-    /// over doubles: a non-finite width falls through to "do not persist", which
-    /// is the fail-closed side -- the same choice, for the same reason, as
-    /// <see cref="HasMinimapReservationDebt"/>.</para>
+    /// <para><b>What this replaced, and why the old wording is gone.</b> The
+    /// predicate used to discriminate on "did the drag deliver LESS than it
+    /// asked for", with an only-forward escape that let a ceiling-limited drag
+    /// commit whenever the write RAISED the stored width, and a carve-out that
+    /// called the resizer floor a genuine choice. Both are deleted. The
+    /// only-forward escape stored a ceiling-derived value, which is the defect
+    /// in bugs/2026-08-11-the-width-disclosure-can-state-a-permanently-false-claim.md;
+    /// the floor carve-out called a frame honest because the number it produced
+    /// happened to be a domain constant. Suppressing the floor here costs
+    /// nothing real: in the latched state the floor is only reachable by
+    /// leftward travel a single monitor cannot supply, and where the frame IS
+    /// honest the floor still commits.</para>
+    /// <para><b>The commit value has no freedom of its own.</b> Where this
+    /// returns true, <c>R &lt;= A</c> holds, so the clamp in
+    /// <c>ClampManualContentWidth</c> (ApplicateViewerView.cs:1126) returns the
+    /// request unchanged: committing the request and committing the clamp output
+    /// are the SAME NUMBER. That is deliberate. The design has one degree of
+    /// freedom -- this gate -- and no second decision downstream of it.</para>
+    /// <para><b>Total over doubles and fail-closed.</b> <c>NaN &lt;= A</c> is
+    /// already false, so a NaN request or a NaN stated width suppresses through
+    /// the comparisons alone. <c>double.NegativeInfinity</c> is the one input
+    /// where <c>R &lt;= A</c> is TRUE, so the explicit finiteness check is
+    /// load-bearing there and nowhere else -- the same fail-closed choice, for
+    /// the same reason, as <see cref="HasMinimapReservationDebt"/>.</para>
     /// </remarks>
     internal static bool ShouldPersistWidthDrag(
         double requestedContentWidth,
-        double appliedContentWidth,
-        double persistedContentWidth)
-        => appliedContentWidth >= requestedContentWidth
-            || persistedContentWidth <= appliedContentWidth;
+        double persistedContentWidth,
+        double availableContentWidth)
+        => double.IsFinite(requestedContentWidth)
+            && requestedContentWidth <= availableContentWidth
+            && persistedContentWidth <= availableContentWidth;
 
     private void ApplyWidthDragDelta(double deltaX)
     {
@@ -1195,6 +1250,22 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
             return;
         }
 
+        // LOAD-BEARING INVARIANT -- DO NOT DEFER EITHER CALL BELOW.
+        //
+        // ApplyWidthDragDelta (ApplicateViewerView.cs:946) lays the column out
+        // and FinishWidthHandleDrag (ApplicateViewerView.cs:806) decides whether
+        // to persist, and they must run in ONE synchronous turn on the UI thread,
+        // in this order, with no layout pass or Dispatcher hop between them.
+        // FinishWidthHandleDrag re-reads the ceiling from Bounds.Width and
+        // _webMinimapReservedWidth; running here means the ceiling it reads IS
+        // the ceiling that produced the picture on screen at release, which is
+        // the whole basis of ShouldPersistWidthDrag (ApplicateViewerView.cs:938)
+        // -- both of its conjuncts compare against the user's own view.
+        //
+        // Route FinishWidthHandleDrag through Dispatcher.Post (or let a resize
+        // land between the two) and the invariant dies SILENTLY: the gate keeps
+        // returning answers, they are just answers about a window the user was
+        // no longer looking at when he let go.
         ApplyWidthDragDelta(e.DeltaX);
         if (e.Phase == ApplicateWebWidthDragPhase.End)
         {
