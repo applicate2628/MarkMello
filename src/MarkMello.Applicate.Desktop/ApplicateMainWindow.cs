@@ -443,9 +443,36 @@ public sealed class ApplicateMainWindow : MainWindow
             return;
         }
 
-        // Detach from current parent so we can re-host inside the Popup.
-        // The Border was placed as a sibling overlay over BodyPanel with
-        // ZIndex=300 — ineffective against WebView2's Win32 airspace.
+        // RETIRE upstream's in-tree instance — never MOVE it. Upstream places it as a
+        // sibling overlay over BodyPanel with ZIndex=300, which is ineffective against
+        // WebView2's Win32 airspace; leaving it in place would also double-draw the hint
+        // wherever the WebView does not cover the body. Removing it only DETACHES it, and
+        // a detached control is inert to this window's layout: Avalonia's
+        // LayoutManager.InvalidateArrange guards on IsAttachedToVisualTree and skips a
+        // detached control silently. It is never re-hosted anywhere.
+        //
+        // WHY IT IS NOT RE-HOSTED — this is the whole point of the shape below.
+        // Re-parenting this subtree while it was still ATTACHED is what crashed the app
+        // at startup with 0xC000041D (STATUS_FATAL_USER_CALLBACK_EXCEPTION). The chain is
+        // settled by five byte-identical crash dumps; see
+        // work-items/bugs/2026-08-01-app-crashes-on-session-with-nine-documents.md:
+        //
+        //   The 24 nodes of this subtree get queued into the SHELL's LayoutManager
+        //   `_toArrange` while rooted in the shell. `IsOpen = true` below opens the Popup;
+        //   its PopupRoot positions itself through WindowImpl.set_Position → SetWindowPos,
+        //   and that kernel call re-enters the SHELL's window procedure, which runs the
+        //   shell's arrange pass synchronously. Arrange() now walks up into an unmeasured
+        //   PopupRoot and returns AncestorMeasureInvalid for all 24, so they defer into
+        //   `_toArrangeAfterMeasure`; the drain then calls InvalidateArrange on a control
+        //   whose layout root is no longer that manager's owner, and the ArgumentException
+        //   escapes the window procedure.
+        //
+        // A LIVE control whose layout root changed is the only thing that produces that
+        // throw — so the hint's content is BUILT FRESH below and has never been in the
+        // shell's tree. That is the same shape InstallDocumentHealthBannerOverlay and
+        // InstallExportFailureNoticeOverlay already use, and the reason neither of them
+        // has ever raised this. Do not "optimise" this back into moving the upstream
+        // Border: the crash returns, and it returns only under startup load.
         if (statusBorder.Parent is Panel currentParent)
         {
             currentParent.Children.Remove(statusBorder);
@@ -471,7 +498,7 @@ public sealed class ApplicateMainWindow : MainWindow
             OverlayDismissEventPassThrough = true,
             Topmost = false,
             Focusable = false,
-            Child = statusBorder
+            Child = BuildStatusHint(),
         };
 
         // Append the Popup itself as a child of bodyPanel so Avalonia keeps
@@ -1070,6 +1097,114 @@ public sealed class ApplicateMainWindow : MainWindow
         bodyPanel.Children.Add(grid);
 
         InstallChevronGlyphTracking(chevronPath, chevronButton);
+    }
+
+    /// <summary>
+    /// Bottom status hint content — word count / read time on the left, the three
+    /// keyboard shortcuts on the right — built FRESH for the Popup that floats it above
+    /// the WebView.
+    ///
+    /// <para><b>Fresh, not moved.</b> This mirrors the layout of the
+    /// <c>Border.mm-status</c> subtree in MainWindow.axaml:595-679, which stays the
+    /// definition for upstream (non-Applicate) builds of this window. Applicate builds a
+    /// second instance instead of relocating upstream's, because relocating an ATTACHED
+    /// subtree between layout roots is the 0xC000041D startup crash documented at the
+    /// removal site in <see cref="InstallStatusHintAboveWebView"/>. This is the shape the
+    /// other two notice installers already use.</para>
+    ///
+    /// <para><b>What is single-owned and therefore NOT duplicated.</b> Every string is a
+    /// localized view-model property (no literal copy of any label lives here); the
+    /// visual treatment of the key caps and of the faint labels comes from the shared
+    /// <c>Border.kbd</c> style (Themes/Controls.axaml:263-275) and the
+    /// <c>MmTextFaintBrush</c> / <c>MmDocumentMonoFontFamily</c> resources; and the
+    /// hint's reveal-on-hover behaviour comes from the <c>Border.mm-status</c> /
+    /// <c>Window:pointerover Border.mm-status</c> styles (MainWindow.axaml:88-98), which
+    /// this Border picks up through the same <c>Classes</c> and the same logical position
+    /// under BodyPanel. Only the arrangement (spacing, sizes, alignment) is re-expressed.
+    /// </para>
+    ///
+    /// <para>Two upstream attributes are deliberately not carried over, both provably
+    /// inert here: <c>ZIndex="300"</c>, which only ordered the Border against its former
+    /// BodyPanel siblings and has no meaning as a PopupRoot's only child; and the
+    /// per-TextBlock <c>IsVisible="{Binding ShowsReadingStatus}"</c> repeats, which can
+    /// never differ from the binding already on their parent StackPanel.</para>
+    ///
+    /// <para>Unlike the health banner and the export-failure notice this one does NOT go
+    /// through <see cref="CreateBodyNoticePopup"/>: the status hint deliberately keeps
+    /// <c>Topmost=false</c> and a FlipX-but-not-FlipY constraint adjustment, both
+    /// explained at its Popup construction. Folding it into the shared factory would
+    /// change that behaviour, which is not what this fix is for.</para>
+    /// </summary>
+    private static Control BuildStatusHint()
+    {
+        static Avalonia.Data.Binding B(string path) => new(path);
+
+        // FontSize 11 + MmTextFaintBrush is the hint's label treatment.
+        static TextBlock Label(Avalonia.Data.Binding text)
+        {
+            var label = new TextBlock { FontSize = 11 };
+            label.Bind(TextBlock.TextProperty, text);
+            label.Bind(TextBlock.ForegroundProperty, label.GetResourceObservable("MmTextFaintBrush"));
+            return label;
+        }
+
+        // FontSize 10 + mono is the key-cap glyph treatment; Border.kbd supplies the
+        // surface, border, radius, padding and min-height.
+        static Border KeyCap(string glyph)
+        {
+            var text = new TextBlock { Text = glyph, FontSize = 10 };
+            text.Bind(TextBlock.FontFamilyProperty, text.GetResourceObservable("MmDocumentMonoFontFamily"));
+            return new Border { Classes = { "kbd" }, Child = text };
+        }
+
+        static StackPanel Shortcut(string modifier, string key, Avalonia.Data.Binding caption)
+        {
+            var label = Label(caption);
+            label.VerticalAlignment = VerticalAlignment.Center;
+            label.Margin = new Thickness(2, 0, 0, 0);
+
+            var group = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+            group.Children.Add(KeyCap(modifier));
+            group.Children.Add(KeyCap(key));
+            group.Children.Add(label);
+            return group;
+        }
+
+        var reading = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 18,
+            VerticalAlignment = VerticalAlignment.Bottom,
+        };
+        reading.Bind(Visual.IsVisibleProperty, B(nameof(MainWindowViewModel.ShowsReadingStatus)));
+        reading.Children.Add(Label(B(nameof(MainWindowViewModel.WordCountStatusLabel))));
+        reading.Children.Add(Label(B(nameof(MainWindowViewModel.ReadTimeStatusLabel))));
+
+        var shortcuts = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 14,
+            VerticalAlignment = VerticalAlignment.Bottom,
+        };
+        shortcuts.Children.Add(Shortcut("Ctrl", "O", B(nameof(MainWindowViewModel.StatusOpen))));
+        shortcuts.Children.Add(Shortcut("Ctrl", "E", B(nameof(MainWindowViewModel.EditShortcutLabel))));
+        shortcuts.Children.Add(Shortcut("Ctrl", ",", B(nameof(MainWindowViewModel.StatusPrefs))));
+
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        Grid.SetColumn(reading, 0);
+        Grid.SetColumn(shortcuts, 1);
+        row.Children.Add(reading);
+        row.Children.Add(shortcuts);
+
+        return new Border
+        {
+            Classes = { "mm-status" },
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Padding = new Thickness(20, 0, 20, 14),
+            IsHitTestVisible = false,
+            Child = row,
+        };
     }
 
     // Document-health banner content: the defect count + "fix & save" + dismiss.
