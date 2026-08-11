@@ -87,7 +87,17 @@ This fork keeps upstream MarkMello source files unchanged. Fork-specific behavio
   arrived a fraction of a second later and was even noticed, but there was no path from noticing it to
   rebuilding the picture. There is now. Measured: absent in 6 of 10 launches before, 0 of 10 after.
 
-**Honest limits.** Both fixes were measured in a development build on one machine, and the minimap measurement
+- **The application no longer dies at startup on a busy machine.** A third startup crash, separate from the two
+  above and the one this family has been chasing since July — it needed a loaded machine to appear, which is
+  why it was caught only by accident and never on demand. The cause: the small hint in the bottom-right corner
+  (word count, reading time, shortcuts) was being lifted out of the window and re-hosted into its own floating
+  layer *while still live*. Opening that layer makes it position itself, which makes Windows deliver the
+  window's pending resize right back into the middle of that work — and the twenty-four pieces of the hint were
+  then laid out against a parent that was no longer theirs. The hint now builds its own copy instead of moving
+  the original, matching what the two neighbouring notices in the same file already did. Measured: 10 crashes
+  in 12 runs that reached the race before, 0 in 22 after.
+
+**Honest limits.** All three fixes were measured in a development build on one machine, and the minimap measurement
 used one large document with the minimap setting on. The startup crash also has two neighbours that are NOT
 fixed here: a third startup fault that only appears on a heavily loaded machine, and a path where the window
 is closed by Windows itself while shutting down, which no test can currently produce. Both are recorded.
