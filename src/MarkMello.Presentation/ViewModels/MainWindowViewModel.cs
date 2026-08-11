@@ -9,6 +9,7 @@ using MarkMello.Domain;
 using MarkMello.Domain.Diagnostics;
 using MarkMello.Presentation.Diagnostics;
 using MarkMello.Presentation.Localization;
+using System.Globalization;
 using System.Reflection;
 using System.ComponentModel;
 
@@ -575,6 +576,13 @@ public partial class MainWindowViewModel : ObservableObject
     // a width would license the panel to speak.
     private double _deliveredContentWidth = double.NaN;
 
+    // null = "the width entry is showing the configured width". Anything else is
+    // text the user has typed and not yet committed. Deliberately NOT seeded with
+    // a formatted default: a second stored copy of the width would have to be
+    // kept in step with every writer of the preference, and the one that forgot
+    // would put a stale number on screen.
+    private string? _contentWidthDraft;
+
     /// <summary>
     /// The content width the surface that lays the document column out is
     /// actually giving it, in the same units as <see cref="ContentWidthSetting"/>
@@ -638,6 +646,124 @@ public partial class MainWindowViewModel : ObservableObject
     /// stated nothing whatsoever about the setting in force.
     /// </remarks>
     public string ContentWidthLabel => $"{ReadingPreferences.ContentWidth}px";
+
+    /// <summary>
+    /// The unit the width row states and the width entry accepts. One owner, so
+    /// the suffix shown beside the field and the suffix the parser tolerates
+    /// cannot drift apart.
+    /// </summary>
+    public const string ContentWidthUnit = "px";
+
+    /// <summary>
+    /// The width row's editable readout: the CONFIGURED content width in whole
+    /// pixels, as text. Same quantity as <see cref="ContentWidthLabel"/> without
+    /// the unit — never <see cref="DeliveredContentWidth"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>A DRAFT holder, not a second copy of the setting. While the field is
+    /// untouched <c>_contentWidthDraft</c> is null and the getter derives the text
+    /// from <see cref="ReadingPreferences"/>, so a preset click, a width-handle
+    /// commit, a settings restore and a reset all show through without any writer
+    /// having to remember this property exists.</para>
+    /// <para>The setter records what has been typed so far and commits
+    /// NOTHING. This value drives a document relayout: committing per keystroke
+    /// would thrash the layout and would persist half-typed numbers — "1" on the
+    /// way to "1461" is a width, and a legal one. <see
+    /// cref="CommitContentWidthText"/> is the only path from this text to the
+    /// preference, and Enter and focus loss are its only callers.</para>
+    /// </remarks>
+    public string ContentWidthText
+    {
+        get => _contentWidthDraft ?? FormatContentWidth(ReadingPreferences.ContentWidth);
+        set
+        {
+            if (string.Equals(ContentWidthText, value, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _contentWidthDraft = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// Commits whatever is in <see cref="ContentWidthText"/> to the width
+    /// preference, then restates the field from what was actually stored.
+    /// </summary>
+    /// <remarks>
+    /// The write goes through <see cref="ContentWidthSetting"/> — the same
+    /// property the three presets set — so the entry adds no second route into
+    /// the preference and inherits that route's normalization and persistence
+    /// unchanged.
+    /// </remarks>
+    public void CommitContentWidthText()
+    {
+        if (TryParseContentWidth(_contentWidthDraft, out var requestedContentWidth))
+        {
+            ContentWidthSetting = requestedContentWidth;
+        }
+
+        // Unconditional, and this is the part that stops the field lying. The
+        // request may have been unparseable or empty (nothing was written), it
+        // may have been clamped by ReadingPreferences.NormalizeContentWidth, or
+        // ContentWidthSetting may have short-circuited because it named the width
+        // already in force. In each of those the preference raised no change of
+        // its own, so without this the typed text would stay on screen as a claim
+        // about a setting that was never stored.
+        _contentWidthDraft = null;
+        OnPropertyChanged(nameof(ContentWidthText));
+    }
+
+    /// <summary>
+    /// Reads a width entry. Whole pixels, optionally carrying the unit the row
+    /// prints beside the field.
+    /// </summary>
+    /// <remarks>
+    /// The admissible RANGE is deliberately not decided here:
+    /// <c>ReadingPreferences.NormalizeContentWidth</c> owns the
+    /// [<see cref="ReadingPreferences.MinContentWidth"/>,
+    /// <see cref="ReadingPreferences.MaxContentWidth"/>] clamp and stays its only
+    /// owner, which is why a typed 10 and a typed 99999 are both accepted here
+    /// and both come back out of the preference as the width that was actually
+    /// stored. The clamp below is a CONVERSION guard, not a policy one:
+    /// <see cref="ContentWidthSetting"/> narrows to <see cref="int"/>, and an
+    /// out-of-int-range value would otherwise be cast to a width nobody typed.
+    /// </remarks>
+    internal static bool TryParseContentWidth(string? text, out int requestedContentWidth)
+    {
+        requestedContentWidth = 0;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        var candidate = text.Trim();
+        if (candidate.EndsWith(ContentWidthUnit, StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = candidate[..^ContentWidthUnit.Length].TrimEnd();
+        }
+
+        // long, not int: a typed 99999999999 must clamp to the persistable
+        // ceiling like any other over-large request, not fail to parse and get
+        // silently reverted as if it were nonsense.
+        if (!long.TryParse(candidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+        {
+            return false;
+        }
+
+        requestedContentWidth = (int)Math.Clamp(parsed, int.MinValue, int.MaxValue);
+        return true;
+    }
+
+    /// <summary>
+    /// Digits only and culture-invariant: this text is round-tripped through
+    /// <see cref="TryParseContentWidth"/>, so a group separator that one culture
+    /// prints and another refuses would make the field unable to re-read itself.
+    /// </summary>
+    private static string FormatContentWidth(int contentWidth)
+        => contentWidth.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>
     /// True when the reported viewport cannot express the configured width, so
@@ -1777,6 +1903,13 @@ public partial class MainWindowViewModel : ObservableObject
             OnPropertyChanged(nameof(ContentWidthLabel));
             OnPropertyChanged(nameof(IsContentWidthConstrained));
             OnPropertyChanged(nameof(ContentWidthConstraintHint));
+
+            // A width that arrives from anywhere else — a preset, the width
+            // handle, a settings restore, a reset — supersedes whatever is
+            // half-typed in the entry, so the draft is dropped rather than left
+            // to contradict the setting the row now holds.
+            _contentWidthDraft = null;
+            OnPropertyChanged(nameof(ContentWidthText));
         }
 
         // Seed the live TOC-column width from persisted prefs (load / reset /

@@ -757,6 +757,47 @@
     <Setter Property="TextAlignment" Value="Right" />
   </Style>
 
+  <!-- Editable sibling of mm-slider-value: same mono/11px readout typography, so
+       a settings row that lets its number be typed does not read as a different
+       kind of number. Single-line by construction (AcceptsReturn=False), because
+       Enter is a commit here and must never insert a newline instead. -->
+  <Style Selector="TextBox.mm-settings-number">
+    <Setter Property="Width" Value="62" />
+    <Setter Property="MinWidth" Value="62" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="MinHeight" Value="24" />
+    <Setter Property="Padding" Value="6,0" />
+    <Setter Property="AcceptsReturn" Value="False" />
+    <Setter Property="TextWrapping" Value="NoWrap" />
+    <Setter Property="TextAlignment" Value="Right" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="HorizontalContentAlignment" Value="Right" />
+    <Setter Property="FontFamily" Value="{DynamicResource MmDocumentMonoFontFamily}" />
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="Foreground" Value="{DynamicResource MmTextBrush}" />
+    <Setter Property="CaretBrush" Value="{DynamicResource MmTextBrush}" />
+    <Setter Property="SelectionBrush" Value="{DynamicResource MmAccentSoftBrush}" />
+    <Setter Property="CornerRadius" Value="4" />
+  </Style>
+  <Style Selector="TextBox.mm-settings-number /template/ Border#PART_BorderElement">
+    <Setter Property="Background" Value="{DynamicResource MmSurfaceBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource MmBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="4" />
+  </Style>
+  <!-- Focus is stated on the field's own border rather than an adorner ring: the
+       row is 320px wide and the default adorner sits outside the control box,
+       where it would collide with the segmented control above it. -->
+  <Style Selector="TextBox.mm-settings-number:focus /template/ Border#PART_BorderElement">
+    <Setter Property="Background" Value="{DynamicResource MmElevatedBackgroundBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource MmAccentBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+  <Style Selector="TextBox.mm-settings-number:pointerover /template/ Border#PART_BorderElement">
+    <Setter Property="BorderBrush" Value="{DynamicResource MmAccentBrush}" />
+  </Style>
+
   <Style Selector="Border.mm-editor-pane">
     <Setter Property="Background" Value="{DynamicResource MmElevatedBackgroundBrush}" />
     <Setter Property="BorderBrush" Value="Transparent" />

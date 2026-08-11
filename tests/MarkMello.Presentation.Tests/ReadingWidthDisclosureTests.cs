@@ -87,6 +87,20 @@ public sealed class ReadingWidthDisclosureTests
         Assert.Equal(string.Empty, viewModel.ContentWidthConstraintHint);
     }
 
+    // bugs/2026-08-11-the-width-disclosure-can-state-a-permanently-false-claim.md,
+    // the cheap half of its falsifying probe. This records the PRECONDITION only and
+    // deliberately asserts the predicate's CURRENT answer: on a genuine shortfall a
+    // sub-pixel gap is a real gap and TRUE is the right verdict, exactly as the
+    // (1461, 1460.9) row above already pins. The defect is not here -- it is that the
+    // width-drag commit path can manufacture this exact input pair out of its own
+    // rounding, which is asserted where that round trip lives
+    // (ApplicateViewerViewTests.AWideningDragAtAFractionalCeilingDoesNotManufactureAConstraint).
+    [Fact]
+    public void ASubPixelShortfallIsReportedAsAConstraint()
+    {
+        Assert.True(MainWindowViewModel.IsContentWidthConstrainedAt(881, 880.8));
+    }
+
     [Theory]
     // Never reported, or reported as something that is not a width at all.
     [InlineData(1461, double.NaN, false)]
@@ -278,12 +292,20 @@ public sealed class ReadingWidthDisclosureTests
 
         // Half one: the configured width is stated, in the panel's own readout
         // idiom, whether or not a preset matches it.
+        //
+        // That readout was a read-only TextBlock bound to ContentWidthLabel until
+        // the width row gained a numeric entry; the entry now IS the readout and
+        // states the same quantity (ReadingWidthEntryTests pins ContentWidthText
+        // against ContentWidthLabel, and pins the entry to the CONFIGURED width
+        // rather than the delivered one). Retargeted rather than dropped: what
+        // must not regress is that the row is never mute about the width in
+        // force, not which control carries the number.
         Assert.Contains(
-            "Text=\"{Binding ContentWidthLabel}\"",
+            "Text=\"{Binding ContentWidthText, Mode=TwoWay}\"",
             readingSettings,
             StringComparison.Ordinal);
         Assert.Contains(
-            "Classes=\"mm-slider-value\"",
+            "Classes=\"mm-settings-number\"",
             readingSettings,
             StringComparison.Ordinal);
 

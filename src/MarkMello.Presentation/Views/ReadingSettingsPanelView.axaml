@@ -210,14 +210,40 @@
                             </RadioButton>
                           </StackPanel>
                         </Border>
-                        <!-- The configured width, always. The three presets are
-                             640/820/1080; the width handle persists ANY width, so
-                             without this the row went completely mute for every
-                             value that is not one of the three - no number, no
-                             checked segment, nothing. -->
-                        <TextBlock Classes="mm-slider-value"
-                                   HorizontalAlignment="Right"
-                                   Text="{Binding ContentWidthLabel}" />
+                        <!-- The configured width, always, and now also the only
+                             way to STATE an arbitrary one from this panel. The
+                             three presets are 640/820/1080; the width handle
+                             persists ANY width, so without a number here the row
+                             went completely mute for every value that is not one
+                             of the three - no number, no checked segment,
+                             nothing. It was a read-only readout until the entry
+                             below replaced it, which left the drag handle as the
+                             sole expressive control over an arbitrary width (see
+                             decisions/2026-08-11-the-width-preference-cannot-hold-
+                             two-quantities.md).
+
+                             Commit is Enter and focus loss ONLY, wired in the
+                             code-behind: the binding keeps ContentWidthText in
+                             step with the field while typing, and that property
+                             is a draft holder that writes no preference. A width
+                             drives a document relayout, so a per-keystroke commit
+                             would both thrash the layout and persist half-typed
+                             numbers. -->
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center">
+                          <TextBox Name="ContentWidthEntry"
+                                   Classes="mm-settings-number"
+                                   Text="{Binding ContentWidthText, Mode=TwoWay}"
+                                   AutomationProperties.Name="{Binding ReadingWidthLabel}"
+                                   KeyDown="OnContentWidthEntryKeyDown"
+                                   LostFocus="OnContentWidthEntryLostFocus" />
+                          <TextBlock Classes="mm-slider-value"
+                                     MinWidth="0"
+                                     VerticalAlignment="Center"
+                                     Text="{x:Static vm:MainWindowViewModel.ContentWidthUnit}" />
+                        </StackPanel>
                       </StackPanel>
                     </Grid>
                     <!-- Disclosure for
