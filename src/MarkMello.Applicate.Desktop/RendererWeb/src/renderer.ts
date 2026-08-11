@@ -4672,6 +4672,19 @@ function queueMinimapViewportUpdate(layoutState?: CachedLayoutState, perfMarkNam
 function queueMinimapRefreshAfterLayoutSettles(): void {
   window.clearTimeout(minimapRefreshTimer);
   minimapRefreshTimer = window.setTimeout(() => {
+    // The panning-drag suppression (269cc51) is read HERE, on the frame the work
+    // would actually run, not where the debounce was armed: a drag that begins
+    // inside the pre-existing 100 ms window is exactly the case an arm-time read
+    // misses. Dropping — not deferring — because the release path already runs a
+    // canonical update: handleMinimapPointerUp clears minimapDragging and THEN
+    // calls queuePostScroll, so that postScroll is unsuppressed and its
+    // layoutState reaches queueMinimapViewportUpdate through the coalescer.
+    // Re-arming the debounce instead would be time-based drag coordination,
+    // which this repository forbids outright.
+    // (Symbol names, not line numbers: anchors in this file drift.)
+    if (isMinimapPanningDrag()) {
+      return;
+    }
     // Stage 2 decoupling: only viewport update on resize; content rebuild
     // is driven by content-change OR Phase B (Task 15) — not by layout settling.
     queueMinimapViewportUpdate();
@@ -4792,6 +4805,17 @@ function scheduleResizeReactions(): void {
       return;
     }
     updateWidthHandlePositionForCurrentLayout();
+    // The minimap half — and ONLY the minimap half — is suppressed during a
+    // panning drag. `updateMinimapViewport` is one of the four things 269cc51
+    // exists to keep out of drag frames; the width-handle reposition above is
+    // not, and it must stay. Unlike the width drag — whose release path
+    // (handleWidthHandlePointerUp / cancelWidthHandleDrag) calls
+    // updateWidthHandlePosition itself — handleMinimapPointerUp runs NO handle
+    // reconciliation, so widening this gate to cover the line above would strand
+    // the handle at a stale x whenever the document resized mid-pan.
+    if (isMinimapPanningDrag()) {
+      return;
+    }
     queueMinimapViewportUpdate();
   });
 }
@@ -4808,8 +4832,32 @@ type AppliedReadingPreferences = {
   widthResizerVisibility: WidthResizerVisibility;
 };
 
+// Which fields the not-yet-deferred half still owes work for. Computed by
+// publishReadingPreferences at the moment it applies Phase A, because that is
+// the moment `lastAppliedReadingPreferences` moves — a diff taken any later
+// would compare `next` against itself and report "nothing changed", silently
+// disabling Phase B.
+type ReadingPreferenceChanges = {
+  fontFamily: boolean;
+  fontSize: boolean;
+  lineHeight: boolean;
+  maxWidth: boolean;
+  minimapMode: boolean;
+  viewerChrome: boolean;
+  documentScroll: boolean;
+  wheelProxy: boolean;
+  widthResizerVisibility: boolean;
+};
+
 let lastAppliedReadingPreferences: AppliedReadingPreferences | null = null;
 let pendingReadingPreferences: AppliedReadingPreferences | null = null;
+let pendingReadingPreferenceChanges: ReadingPreferenceChanges | null = null;
+// The before-image the first-prefs bootstrap is gated on. It used to be a local
+// snapshot taken one line above the flag raise; it is module state now only
+// because the raise can happen a frame before the flush that consumes it.
+// Cleared by the flush, never by the publish, so the bootstrap decision keeps
+// running on exactly the frame it ran on before.
+let pendingFirstHostPreferencesArrival = false;
 let pendingReadingPreferencesSkipFrameWait = false;
 let applyPrefsFrameRequested = false;
 // Host-provided floor for max-width during drag (mirrors host's clamp).
@@ -4849,7 +4897,29 @@ function applyReadingPreferences(message: Extract<HostMessage, { type: "reading-
   pendingReadingPreferences = next;
   pendingReadingPreferencesSkipFrameWait =
     pendingReadingPreferencesSkipFrameWait || message.skipFrameWait === true;
-  if (!next.viewerChromeEnabled) {
+  // The FIRST reading-preferences message is not a live update — it is the
+  // renderer's transition from built-in defaults (minimapMode "off" :126,
+  // viewerChromeEnabled false :224, hasReceivedHostPreferences false :127) to
+  // host truth, and it must be atomic with its own arrival. Deferring it to a
+  // frame made "the host has told us" and "we act on what the host told us" two
+  // separate instants, and the host posts reading-preferences and load-document
+  // back-to-back (ApplicateWebMarkdownDocumentView.cs :2827-2831 raise the shell
+  // gate through a RunContinuationsAsynchronously TCS :1867, so both are queued
+  // before the load's continuation runs). Two messages posted back-to-back have
+  // no frame between them, so the load's chrome pass read the DEFAULTS and
+  // refused the minimap with `host-prefs-missing`; the frame then arrived, the
+  // minimap turned on, and `body.mm-has-minimap` added 168 px to the document's
+  // own max-width and padding-right AFTER the document was already on screen.
+  //
+  // Publishing here, and only on the first arrival, changes nothing about WHEN
+  // the deferred half runs: the rAF below is still queued, still carries Phase B
+  // and the first-prefs bootstrap, and still sees `hadHostPreferences === false`
+  // via pendingFirstHostPreferencesArrival. Live updates keep the coalescing
+  // above verbatim — they are value changes inside an already-published
+  // contract, and no reader denies on them.
+  if (!hasReceivedHostPreferences) {
+    publishReadingPreferences(next);
+  } else if (!next.viewerChromeEnabled) {
     viewerChromeEnabled = false;
     applyViewerChromeState();
     updateMinimapVisibility(true);
@@ -4860,24 +4930,62 @@ function applyReadingPreferences(message: Extract<HostMessage, { type: "reading-
   requestAnimationFrame(flushPendingReadingPreferences);
 }
 
-function flushPendingReadingPreferences(): void {
-  applyPrefsFrameRequested = false;
-  const next = pendingReadingPreferences;
-  const skipFrameWait = pendingReadingPreferencesSkipFrameWait;
-  pendingReadingPreferences = null;
-  pendingReadingPreferencesSkipFrameWait = false;
-  if (!next) return;
-
+// Phase A — presentation. Extracted from flushPendingReadingPreferences so the
+// arrival owner can run it in the task the message arrived in; the flush still
+// calls it for every message that did NOT already publish.
+//
+// Writers, enumerated by name (not by call shape) — both sets verified:
+//   hasReceivedHostPreferences: this function (:4996) is the ONLY writer past
+//     the `false` initializer at :127. The arrival flag and the values it
+//     vouches for therefore cannot be published apart.
+//   lastAppliedReadingPreferences: this function (:5052) is the only writer of
+//     the WHOLE record and the only one on the preferences path, but it is NOT
+//     the only writer. Two width-drag syncs also write it, each replacing the
+//     single `maxWidth` field: handleWidthHandlePointerUp (:3212-3221) and
+//     cancelWidthHandleDrag (:3252-3261). Both exist because the drag applies
+//     --mm-document-max-width directly, bypassing this path, so the tracked
+//     value must be re-synced to the DOM or the next host echo diffs against a
+//     stale width and skips re-applying it. Do not reason about this value as
+//     if only this function moved it — the maxWidth field can change under you
+//     between two calls here without any host message.
+function publishReadingPreferences(next: AppliedReadingPreferences): void {
   const prev = lastAppliedReadingPreferences;
-  const fontFamilyChanged = !prev || prev.fontFamily !== next.fontFamily;
-  const fontSizeChanged = !prev || prev.fontSize !== next.fontSize;
-  const lineHeightChanged = !prev || prev.lineHeight !== next.lineHeight;
-  const maxWidthChanged = !prev || prev.maxWidth !== next.maxWidth;
-  const minimapModeChanged = !prev || prev.minimapMode !== next.minimapMode;
-  const viewerChromeChanged = !prev || prev.viewerChromeEnabled !== next.viewerChromeEnabled;
-  const documentScrollChanged = !prev || prev.documentScrollEnabled !== next.documentScrollEnabled;
-  const wheelProxyChanged = !prev || prev.wheelProxyEnabled !== next.wheelProxyEnabled;
-  const widthResizerVisibilityChanged = !prev || prev.widthResizerVisibility !== next.widthResizerVisibility;
+  const changes: ReadingPreferenceChanges = {
+    fontFamily: !prev || prev.fontFamily !== next.fontFamily,
+    fontSize: !prev || prev.fontSize !== next.fontSize,
+    lineHeight: !prev || prev.lineHeight !== next.lineHeight,
+    maxWidth: !prev || prev.maxWidth !== next.maxWidth,
+    minimapMode: !prev || prev.minimapMode !== next.minimapMode,
+    viewerChrome: !prev || prev.viewerChromeEnabled !== next.viewerChromeEnabled,
+    documentScroll: !prev || prev.documentScrollEnabled !== next.documentScrollEnabled,
+    wheelProxy: !prev || prev.wheelProxyEnabled !== next.wheelProxyEnabled,
+    widthResizerVisibility: !prev || prev.widthResizerVisibility !== next.widthResizerVisibility,
+  };
+  const owed = pendingReadingPreferenceChanges;
+  // OR, not replace: when the first arrival publishes here and a second message
+  // lands in the same frame, the flush publishes the second one too, and Phase B
+  // owes the union. Replacing would drop the first message's fields.
+  pendingReadingPreferenceChanges = owed === null ? changes : {
+    fontFamily: owed.fontFamily || changes.fontFamily,
+    fontSize: owed.fontSize || changes.fontSize,
+    lineHeight: owed.lineHeight || changes.lineHeight,
+    maxWidth: owed.maxWidth || changes.maxWidth,
+    minimapMode: owed.minimapMode || changes.minimapMode,
+    viewerChrome: owed.viewerChrome || changes.viewerChrome,
+    documentScroll: owed.documentScroll || changes.documentScroll,
+    wheelProxy: owed.wheelProxy || changes.wheelProxy,
+    widthResizerVisibility: owed.widthResizerVisibility || changes.widthResizerVisibility,
+  };
+
+  const fontFamilyChanged = changes.fontFamily;
+  const fontSizeChanged = changes.fontSize;
+  const lineHeightChanged = changes.lineHeight;
+  const maxWidthChanged = changes.maxWidth;
+  const minimapModeChanged = changes.minimapMode;
+  const viewerChromeChanged = changes.viewerChrome;
+  const documentScrollChanged = changes.documentScroll;
+  const wheelProxyChanged = changes.wheelProxy;
+  const widthResizerVisibilityChanged = changes.widthResizerVisibility;
 
   // Arrival is a fact the moment we hold `next`, so record it BEFORE any work
   // that reads it. Phase A calls updateWidthHandlePositionForCurrentLayout on
@@ -4890,11 +4998,16 @@ function flushPendingReadingPreferences(): void {
   // hasInitialLayoutSettled and re-runs the write) runs BEFORE this frame, so
   // nothing re-ran the write afterwards and the handle stayed hidden for the
   // life of the document. Same defect class as the cached-restore reveal.
-  // The `hadHostPreferences` snapshot moves WITH the raise: it is the
-  // before-image the first-prefs bootstrap below is gated on, so the two are
-  // one transaction and splitting them would disable that bootstrap entirely.
-  const hadHostPreferences = hasReceivedHostPreferences;
-  hasReceivedHostPreferences = true;
+  // The before-image moves WITH the raise: it is what the first-prefs bootstrap
+  // is gated on, so the two are one transaction and splitting them would disable
+  // that bootstrap entirely. It is recorded into module state rather than a local
+  // because the raise now happens in the arrival task while the bootstrap still
+  // runs on the frame — the flush reads it there, so the bootstrap's timing and
+  // its answer are both unchanged.
+  if (!hasReceivedHostPreferences) {
+    pendingFirstHostPreferencesArrival = true;
+    hasReceivedHostPreferences = true;
+  }
 
   // Phase A — presentation (cheap, synchronous).
   const root = document.documentElement;
@@ -4955,6 +5068,39 @@ function flushPendingReadingPreferences(): void {
   // observed by the canonical ResizeObserver wired in DOMContentLoaded. The
   // explicit per-pref-change call here was redundant defensive code from
   // an earlier era when there was no observer; removed for one-path clarity.
+}
+
+function flushPendingReadingPreferences(): void {
+  applyPrefsFrameRequested = false;
+  const next = pendingReadingPreferences;
+  pendingReadingPreferences = null;
+  if (next) {
+    // Idempotent by construction, and that is load-bearing rather than
+    // incidental: when the first arrival already published this same record,
+    // every `*Changed` guard below diffs `next` against itself, reports false,
+    // and Phase A writes nothing a second time. Publishing here unconditionally
+    // is what keeps ONE owner for the arrival flag and the values — do not
+    // "optimize" it into a has-published flag, which would be a second copy of
+    // the same fact.
+    publishReadingPreferences(next);
+  }
+
+  const changes = pendingReadingPreferenceChanges;
+  const skipFrameWait = pendingReadingPreferencesSkipFrameWait;
+  const hadHostPreferences = !pendingFirstHostPreferencesArrival;
+  pendingReadingPreferenceChanges = null;
+  pendingReadingPreferencesSkipFrameWait = false;
+  pendingFirstHostPreferencesArrival = false;
+  // Nothing owed. Reached by the mode-settle-probe's direct calls when the queue
+  // is already drained, exactly as the `!next` early return did before.
+  if (!changes) return;
+
+  const fontFamilyChanged = changes.fontFamily;
+  const fontSizeChanged = changes.fontSize;
+  const lineHeightChanged = changes.lineHeight;
+  const maxWidthChanged = changes.maxWidth;
+  const minimapModeChanged = changes.minimapMode;
+  const viewerChromeChanged = changes.viewerChrome;
 
   // Phase B — heavy work (minimap viewport recompute). Only schedule when a
   // layout-affecting field actually changed; debounce so rapid slider drags
@@ -6899,6 +7045,25 @@ document.addEventListener("DOMContentLoaded", () => {
       // scheduleResizeReactions() below, whose rAF calls
       // updateWidthHandlePositionForCurrentLayout (:3004-3011) — the one cached-height
       // consumer with no live fallback. Same tick, no added read at that consumer.
+      //
+      // DELIBERATELY OUTSIDE the minimap-panning suppression the three sinks below
+      // now carry. Two independent reasons, either sufficient:
+      //   * it performs none of the four things 269cc51 removes from drag frames.
+      //     With a live clone this is one root.scrollHeight read, one scalar assign
+      //     and invalidateMinimapCloneMeasuredGeometry — no block-index search, no
+      //     math-observation-window recompute, no source-line IPC, no
+      //     updateMinimapViewport. The heavy branch is behind its own
+      //     `!minimapSourceReady` gate, and shouldShowMinimap lists that same flag
+      //     among its preconditions, so the minimap a pointer can grab is by
+      //     construction on the cheap branch;
+      //   * suppressing it would REGRESS. This is the only invalidation edge
+      //     minimapDocumentHeight has, and a dropped tick is not replayed: the
+      //     release flush passes a layoutState, which takes the NON-invalidating
+      //     branch of queueMinimapViewportUpdate. The warm-up's terminal-edge
+      //     comment names exactly this shape for the widthHandleDragging gate —
+      //     "nothing re-asks until the next unrelated resize". Adding a second
+      //     drag flag to that gate would reproduce the dead end this door closed.
+      //     Pinned by vitest/rendererMinimapDragResizeSuppress.test.ts.
       reconcileMinimapWithDocumentHeight();
       // 100ms-debounced rebuild path stays as-is — it's already coarse.
       queueMinimapRefreshAfterLayoutSettles();
@@ -6908,7 +7073,16 @@ document.addEventListener("DOMContentLoaded", () => {
       // does not snap the chrome on every observer tick.
       scheduleResizeReactions();
       invalidateSourceLineAnchors();
-      window.requestAnimationFrame(() => postScroll());
+      // Same suppression argument the scroll coalescer (queuePostScroll, below)
+      // already passes, spelled identically — this call site was the ONLY
+      // per-frame-reachable postScroll still taking the default `false`.
+      // Suppressed, postScroll still publishes scrollTop/scrollHeight/
+      // clientHeight, so the host scrollbar overlay keeps tracking a document
+      // that resizes mid-pan; only the block-index searches and the
+      // math-observation-window recompute defer to the unsuppressed release
+      // flush. Read INSIDE the frame, not at schedule time, so a drag that
+      // starts between the two is still seen.
+      window.requestAnimationFrame(() => postScroll(isMinimapPanningDrag()));
     });
     resizeObserver.observe(documentElement);
     resizeObserver.observe(document.body);

@@ -974,6 +974,23 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
             {
                 ApplyWebAvailableContentWidth(availableContentWidth);
             }
+
+            // Same guard, same pass, same already-clamped number: the reading
+            // settings panel discloses the width it is actually getting
+            // (bugs/2026-07-27-content-width-setting-silently-clamped-to-viewport.md).
+            // visibleContentWidth is reused rather than recomputed — a third
+            // evaluation of this policy is exactly the divergence the record
+            // warns about, and the two clamp ends already differ between this
+            // surface and edit-preview.
+            //
+            // NOT deferred with the web write above. That debounce exists to
+            // spare Chromium on heavy documents; the Avalonia-side column
+            // (_documentLayer/_column below) takes this width immediately, so
+            // the panel would be describing a stale layout if it waited. The
+            // write is a double compare that raises PropertyChanged only when
+            // the disclosure's own step function moves, so there is no storm to
+            // debounce and no timer is involved.
+            _viewModel.DeliveredContentWidth = visibleContentWidth;
         }
         // View.MinHeight intentionally NOT set here. The View has
         // VerticalAlignment=Stretch (set in its ctor) and is parented

@@ -5040,6 +5040,9 @@
   function queueMinimapRefreshAfterLayoutSettles() {
     window.clearTimeout(minimapRefreshTimer);
     minimapRefreshTimer = window.setTimeout(() => {
+      if (isMinimapPanningDrag()) {
+        return;
+      }
       queueMinimapViewportUpdate();
     }, MINIMAP_REFRESH_DEBOUNCE_MS);
   }
@@ -5124,11 +5127,16 @@
         return;
       }
       updateWidthHandlePositionForCurrentLayout();
+      if (isMinimapPanningDrag()) {
+        return;
+      }
       queueMinimapViewportUpdate();
     });
   }
   var lastAppliedReadingPreferences = null;
   var pendingReadingPreferences = null;
+  var pendingReadingPreferenceChanges = null;
+  var pendingFirstHostPreferencesArrival = false;
   var pendingReadingPreferencesSkipFrameWait = false;
   var applyPrefsFrameRequested = false;
   var RENDERER_FALLBACK_MIN_MAX_WIDTH = 320;
@@ -5156,7 +5164,9 @@
     };
     pendingReadingPreferences = next;
     pendingReadingPreferencesSkipFrameWait = pendingReadingPreferencesSkipFrameWait || message.skipFrameWait === true;
-    if (!next.viewerChromeEnabled) {
+    if (!hasReceivedHostPreferences) {
+      publishReadingPreferences(next);
+    } else if (!next.viewerChromeEnabled) {
       viewerChromeEnabled = false;
       applyViewerChromeState();
       updateMinimapVisibility(true);
@@ -5166,25 +5176,44 @@
     applyPrefsFrameRequested = true;
     requestAnimationFrame(flushPendingReadingPreferences);
   }
-  function flushPendingReadingPreferences() {
-    applyPrefsFrameRequested = false;
-    const next = pendingReadingPreferences;
-    const skipFrameWait = pendingReadingPreferencesSkipFrameWait;
-    pendingReadingPreferences = null;
-    pendingReadingPreferencesSkipFrameWait = false;
-    if (!next) return;
+  function publishReadingPreferences(next) {
     const prev = lastAppliedReadingPreferences;
-    const fontFamilyChanged = !prev || prev.fontFamily !== next.fontFamily;
-    const fontSizeChanged = !prev || prev.fontSize !== next.fontSize;
-    const lineHeightChanged = !prev || prev.lineHeight !== next.lineHeight;
-    const maxWidthChanged = !prev || prev.maxWidth !== next.maxWidth;
-    const minimapModeChanged = !prev || prev.minimapMode !== next.minimapMode;
-    const viewerChromeChanged = !prev || prev.viewerChromeEnabled !== next.viewerChromeEnabled;
-    const documentScrollChanged = !prev || prev.documentScrollEnabled !== next.documentScrollEnabled;
-    const wheelProxyChanged = !prev || prev.wheelProxyEnabled !== next.wheelProxyEnabled;
-    const widthResizerVisibilityChanged = !prev || prev.widthResizerVisibility !== next.widthResizerVisibility;
-    const hadHostPreferences = hasReceivedHostPreferences;
-    hasReceivedHostPreferences = true;
+    const changes = {
+      fontFamily: !prev || prev.fontFamily !== next.fontFamily,
+      fontSize: !prev || prev.fontSize !== next.fontSize,
+      lineHeight: !prev || prev.lineHeight !== next.lineHeight,
+      maxWidth: !prev || prev.maxWidth !== next.maxWidth,
+      minimapMode: !prev || prev.minimapMode !== next.minimapMode,
+      viewerChrome: !prev || prev.viewerChromeEnabled !== next.viewerChromeEnabled,
+      documentScroll: !prev || prev.documentScrollEnabled !== next.documentScrollEnabled,
+      wheelProxy: !prev || prev.wheelProxyEnabled !== next.wheelProxyEnabled,
+      widthResizerVisibility: !prev || prev.widthResizerVisibility !== next.widthResizerVisibility
+    };
+    const owed = pendingReadingPreferenceChanges;
+    pendingReadingPreferenceChanges = owed === null ? changes : {
+      fontFamily: owed.fontFamily || changes.fontFamily,
+      fontSize: owed.fontSize || changes.fontSize,
+      lineHeight: owed.lineHeight || changes.lineHeight,
+      maxWidth: owed.maxWidth || changes.maxWidth,
+      minimapMode: owed.minimapMode || changes.minimapMode,
+      viewerChrome: owed.viewerChrome || changes.viewerChrome,
+      documentScroll: owed.documentScroll || changes.documentScroll,
+      wheelProxy: owed.wheelProxy || changes.wheelProxy,
+      widthResizerVisibility: owed.widthResizerVisibility || changes.widthResizerVisibility
+    };
+    const fontFamilyChanged = changes.fontFamily;
+    const fontSizeChanged = changes.fontSize;
+    const lineHeightChanged = changes.lineHeight;
+    const maxWidthChanged = changes.maxWidth;
+    const minimapModeChanged = changes.minimapMode;
+    const viewerChromeChanged = changes.viewerChrome;
+    const documentScrollChanged = changes.documentScroll;
+    const wheelProxyChanged = changes.wheelProxy;
+    const widthResizerVisibilityChanged = changes.widthResizerVisibility;
+    if (!hasReceivedHostPreferences) {
+      pendingFirstHostPreferencesArrival = true;
+      hasReceivedHostPreferences = true;
+    }
     const root = document.documentElement;
     if (fontFamilyChanged) root.dataset.mmFontFamily = next.fontFamily;
     if (fontSizeChanged) root.style.setProperty("--mm-document-font-size", `${next.fontSize}px`);
@@ -5216,6 +5245,27 @@
       document.body.classList.toggle(WIDTH_RESIZER_ALWAYS_CLASS, widthResizerClasses.alwaysClass);
     }
     lastAppliedReadingPreferences = next;
+  }
+  function flushPendingReadingPreferences() {
+    applyPrefsFrameRequested = false;
+    const next = pendingReadingPreferences;
+    pendingReadingPreferences = null;
+    if (next) {
+      publishReadingPreferences(next);
+    }
+    const changes = pendingReadingPreferenceChanges;
+    const skipFrameWait = pendingReadingPreferencesSkipFrameWait;
+    const hadHostPreferences = !pendingFirstHostPreferencesArrival;
+    pendingReadingPreferenceChanges = null;
+    pendingReadingPreferencesSkipFrameWait = false;
+    pendingFirstHostPreferencesArrival = false;
+    if (!changes) return;
+    const fontFamilyChanged = changes.fontFamily;
+    const fontSizeChanged = changes.fontSize;
+    const lineHeightChanged = changes.lineHeight;
+    const maxWidthChanged = changes.maxWidth;
+    const minimapModeChanged = changes.minimapMode;
+    const viewerChromeChanged = changes.viewerChrome;
     const layoutAffectingChange = fontFamilyChanged || fontSizeChanged || lineHeightChanged || maxWidthChanged || minimapModeChanged || viewerChromeChanged;
     if (layoutAffectingChange) {
       invalidateMinimapCloneMeasuredGeometry();
@@ -6504,7 +6554,7 @@
         queueMinimapRefreshAfterLayoutSettles();
         scheduleResizeReactions();
         invalidateSourceLineAnchors();
-        window.requestAnimationFrame(() => postScroll());
+        window.requestAnimationFrame(() => postScroll(isMinimapPanningDrag()));
       });
       resizeObserver.observe(documentElement);
       resizeObserver.observe(document.body);

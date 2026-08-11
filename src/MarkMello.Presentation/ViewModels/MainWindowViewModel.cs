@@ -571,6 +571,139 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
+    // NaN = "no surface has reported one". Deliberately not 0: 0 is a width, and
+    // a width would license the panel to speak.
+    private double _deliveredContentWidth = double.NaN;
+
+    /// <summary>
+    /// The content width the surface that lays the document column out is
+    /// actually giving it, in the same units as <see cref="ContentWidthSetting"/>
+    /// (text column only, the document's horizontal padding excluded).
+    /// <see cref="double.NaN"/> — the default — means no surface has reported
+    /// one, and the panel then says nothing about the viewport.
+    /// </summary>
+    /// <remarks>
+    /// This is an INPUT, never a second copy of the clamp. The reduction itself
+    /// stays where it is; the settings panel only reports what that owner already
+    /// decided. Recomputing the clamp here would create exactly the divergence the
+    /// record warns about, since a second clamp of the same policy already exists
+    /// on the edit-preview surface with a different formula.
+    /// <para>The sole writer is ApplicateViewerView.ApplyColumnWidth, which hands
+    /// over the <c>visibleContentWidth</c> local it has already computed — the
+    /// result of its own ClampManualContentWidth call — from inside the guard that
+    /// makes the ACTIVE consumer the only one allowed to speak for the layout.
+    /// That guard is load-bearing: an inactive viewer still receives cascaded
+    /// PropertyChanged and would otherwise report this number from its stale
+    /// bounds. Note this is NOT the same quantity as the Avalonia property
+    /// ApplicateWebMarkdownDocumentView.AvailableContentWidth, which the same
+    /// method publishes one branch earlier: that one is the document COLUMN width
+    /// and includes the horizontal padding. Two names, two units — do not wire one
+    /// to the other.</para>
+    /// <para>Writes are expected to be continuous — a layout pass, a window
+    /// resize, every frame of a width-handle drag. That is why the setter raises
+    /// the two derived properties only when their own values change: the input is
+    /// continuous, the disclosure is a step function, and a per-frame
+    /// PropertyChanged storm through an open panel would be a regression.</para>
+    /// </remarks>
+    public double DeliveredContentWidth
+    {
+        get => _deliveredContentWidth;
+        set
+        {
+            // double.Equals, not ==, so a repeated NaN report short-circuits too
+            // (NaN == NaN is false; NaN.Equals(NaN) is true). Guarded by
+            // ARepeatedUnreportedWidthNotifiesNothing, which fails if this
+            // becomes ==.
+            if (_deliveredContentWidth.Equals(value))
+            {
+                return;
+            }
+
+            var wasConstrained = IsContentWidthConstrained;
+            var previousHint = ContentWidthConstraintHint;
+            _deliveredContentWidth = value;
+            OnPropertyChanged();
+            RaiseContentWidthDisclosureChanged(wasConstrained, previousHint);
+        }
+    }
+
+    /// <summary>
+    /// The configured content width, always shown. Same idiom as
+    /// <see cref="FontSizeLabel"/>.
+    /// </summary>
+    /// <remarks>
+    /// Before this the width row carried three preset buttons and no number at
+    /// all, so any width that is not exactly Narrow/Medium/Wide — and the width
+    /// handle persists any width — left every preset unchecked and the panel
+    /// stated nothing whatsoever about the setting in force.
+    /// </remarks>
+    public string ContentWidthLabel => $"{ReadingPreferences.ContentWidth}px";
+
+    /// <summary>
+    /// True when the reported viewport cannot express the configured width, so
+    /// the document column is being laid out narrower than the user asked for.
+    /// </summary>
+    public bool IsContentWidthConstrained
+        => IsContentWidthConstrainedAt(ReadingPreferences.ContentWidth, DeliveredContentWidth);
+
+    /// <summary>
+    /// The sentence the width row shows while <see cref="IsContentWidthConstrained"/>;
+    /// empty otherwise, so an unconstrained window produces no notification churn.
+    /// </summary>
+    public string ContentWidthConstraintHint
+        => IsContentWidthConstrained
+            ? _localization.Format(
+                "ReadingWidthConstrainedHint",
+                GetWholePixelContentWidth(DeliveredContentWidth))
+            : string.Empty;
+
+    /// <summary>
+    /// Is the configured width being truncated by the viewport?
+    /// </summary>
+    /// <remarks>
+    /// The discriminator is "the viewport can give LESS than was asked for" —
+    /// deliberately the same shape as ApplicateViewerView.ShouldPersistWidthDrag,
+    /// so the panel and the width handle tell one story about one setting rather
+    /// than two. The clamp has two ends and only one of them is an imposition:
+    /// the ceiling is the viewport overruling a stated preference, while the floor
+    /// (MinContentWidth) is a width the user can actually ask for and get. Since
+    /// the layout floor and <see cref="ReadingPreferences.MinContentWidth"/> are
+    /// the same number (ApplicateDocumentLayout.MinManualContentWidth = 320.0,
+    /// MinContentWidth = 320), a delivered width at or above that floor can only
+    /// fall short of the configured width by truncation, never by flooring.
+    /// <para>Fail-closed on every degenerate input, because the costly error here
+    /// is a FALSE claim that a setting is not in effect: NaN (never reported),
+    /// infinite, and any value below <see cref="ReadingPreferences.MinContentWidth"/>
+    /// (0 from a pre-layout measure, a negative from an over-subtracted reserve)
+    /// all yield false. A report below the persistable floor cannot describe a
+    /// column this application would ever render, so it is not a report the panel
+    /// will speak from.</para>
+    /// </remarks>
+    internal static bool IsContentWidthConstrainedAt(int configuredContentWidth, double deliveredContentWidth)
+        => double.IsFinite(deliveredContentWidth)
+            && deliveredContentWidth >= ReadingPreferences.MinContentWidth
+            && deliveredContentWidth < configuredContentWidth;
+
+    /// <summary>
+    /// The whole-pixel form of the delivered width. Floor, not round, so the
+    /// number shown never overstates what the reader is getting.
+    /// </summary>
+    internal static int GetWholePixelContentWidth(double deliveredContentWidth)
+        => (int)Math.Floor(deliveredContentWidth);
+
+    private void RaiseContentWidthDisclosureChanged(bool wasConstrained, string previousHint)
+    {
+        if (IsContentWidthConstrained != wasConstrained)
+        {
+            OnPropertyChanged(nameof(IsContentWidthConstrained));
+        }
+
+        if (!string.Equals(ContentWidthConstraintHint, previousHint, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(ContentWidthConstraintHint));
+        }
+    }
+
     public string FontSizeLabel => $"{ReadingPreferences.FontSize}px";
 
     public string LineHeightLabel => ReadingPreferences.LineHeight.ToString("0.00", _localization.Culture);
@@ -1637,6 +1770,13 @@ public partial class MainWindowViewModel : ObservableObject
             OnPropertyChanged(nameof(IsNarrowWidthSelected));
             OnPropertyChanged(nameof(IsMediumWidthSelected));
             OnPropertyChanged(nameof(IsWideWidthSelected));
+            // The disclosure is a function of the configured width too, not only
+            // of the reported viewport. Raised unconditionally here (unlike in the
+            // AvailableContentWidth setter) because this branch runs on a settings
+            // change, which is a user action, not a layout frame.
+            OnPropertyChanged(nameof(ContentWidthLabel));
+            OnPropertyChanged(nameof(IsContentWidthConstrained));
+            OnPropertyChanged(nameof(ContentWidthConstraintHint));
         }
 
         // Seed the live TOC-column width from persisted prefs (load / reset /

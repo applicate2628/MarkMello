@@ -170,39 +170,74 @@
                       StartPoint="0,0.5"
                       EndPoint="1,0.5" />
                 <Border Classes="mm-setting-row">
-                  <Grid ColumnDefinitions="Auto,*"
-                        ColumnSpacing="12">
-                    <StackPanel Grid.Column="0"
-                                Spacing="2"
-                                VerticalAlignment="Center">
-                      <TextBlock Classes="mm-setting-label"
-                                 Text="{Binding ReadingWidthLabel}" />
-                      <TextBlock Classes="mm-setting-hint"
-                                 Text="{Binding ReadingWidthHint}" />
-                    </StackPanel>
-                    <Border Grid.Column="1"
-                            Classes="mm-segmented"
-                            HorizontalAlignment="Right">
-                      <StackPanel Orientation="Horizontal"
-                                  Spacing="1">
-                        <RadioButton Classes="mm-segmented-item"
-                                     GroupName="ReadingWidth"
-                                     IsChecked="{Binding IsNarrowWidthSelected}">
-                          <TextBlock Text="{Binding ReadingWidthNarrow}" />
-                        </RadioButton>
-                        <RadioButton Classes="mm-segmented-item"
-                                     GroupName="ReadingWidth"
-                                     IsChecked="{Binding IsMediumWidthSelected}">
-                          <TextBlock Text="{Binding ReadingWidthMedium}" />
-                        </RadioButton>
-                        <RadioButton Classes="mm-segmented-item"
-                                     GroupName="ReadingWidth"
-                                     IsChecked="{Binding IsWideWidthSelected}">
-                          <TextBlock Text="{Binding ReadingWidthWide}" />
-                        </RadioButton>
+                  <StackPanel Spacing="6">
+                    <Grid ColumnDefinitions="Auto,*"
+                          ColumnSpacing="12">
+                      <StackPanel Grid.Column="0"
+                                  Spacing="2"
+                                  VerticalAlignment="Center">
+                        <TextBlock Classes="mm-setting-label"
+                                   Text="{Binding ReadingWidthLabel}" />
+                        <TextBlock Classes="mm-setting-hint"
+                                   Text="{Binding ReadingWidthHint}" />
                       </StackPanel>
-                    </Border>
-                  </Grid>
+                      <!-- Segments over a readout, stacked the same way the
+                           mode-switch row below stacks its segments over a
+                           slider, so the number costs the row no horizontal
+                           space in a 320 px panel. -->
+                      <StackPanel Grid.Column="1"
+                                  Spacing="6"
+                                  HorizontalAlignment="Right"
+                                  VerticalAlignment="Center">
+                        <Border Classes="mm-segmented"
+                                HorizontalAlignment="Right">
+                          <StackPanel Orientation="Horizontal"
+                                      Spacing="1">
+                            <RadioButton Classes="mm-segmented-item"
+                                         GroupName="ReadingWidth"
+                                         IsChecked="{Binding IsNarrowWidthSelected}">
+                              <TextBlock Text="{Binding ReadingWidthNarrow}" />
+                            </RadioButton>
+                            <RadioButton Classes="mm-segmented-item"
+                                         GroupName="ReadingWidth"
+                                         IsChecked="{Binding IsMediumWidthSelected}">
+                              <TextBlock Text="{Binding ReadingWidthMedium}" />
+                            </RadioButton>
+                            <RadioButton Classes="mm-segmented-item"
+                                         GroupName="ReadingWidth"
+                                         IsChecked="{Binding IsWideWidthSelected}">
+                              <TextBlock Text="{Binding ReadingWidthWide}" />
+                            </RadioButton>
+                          </StackPanel>
+                        </Border>
+                        <!-- The configured width, always. The three presets are
+                             640/820/1080; the width handle persists ANY width, so
+                             without this the row went completely mute for every
+                             value that is not one of the three - no number, no
+                             checked segment, nothing. -->
+                        <TextBlock Classes="mm-slider-value"
+                                   HorizontalAlignment="Right"
+                                   Text="{Binding ContentWidthLabel}" />
+                      </StackPanel>
+                    </Grid>
+                    <!-- Disclosure for
+                         bugs/2026-07-27-content-width-setting-silently-clamped-to-viewport.md.
+                         The clamp itself is correct and deliberate (documented at
+                         ReadingPreferences.cs: "the render path re-clamps to the
+                         live viewport"); the defect was that it was SILENT. The
+                         signal belongs here and not at the clamp, which is a
+                         layout primitive reached on every size-changed event and
+                         every frame of a width drag. It stays inside the width
+                         row it is about - no toast, no banner, no new surface -
+                         and it says the setting is KEPT, which is the same story
+                         the width-handle fix tells (a viewport-imposed width is
+                         not a choice, so it never overwrites a stated one). -->
+                    <TextBlock Classes="mm-setting-hint"
+                               TextWrapping="Wrap"
+                               TextTrimming="None"
+                               IsVisible="{Binding IsContentWidthConstrained}"
+                               Text="{Binding ContentWidthConstraintHint}" />
+                  </StackPanel>
                 </Border>
               </StackPanel>
 

@@ -162,6 +162,10 @@ public partial class MainWindowViewModel
         nameof(ReadingSettingsTooltip),
         nameof(ReadingSizeHint),
         nameof(ReadingSizeLabel),
+        // The width row's constraint sentence. ContentWidthLabel is deliberately
+        // NOT here: it is bare digits plus "px", exactly like FontSizeLabel, and
+        // carries no localized text to refresh.
+        nameof(ContentWidthConstraintHint),
         nameof(ReadingWidthHint),
         nameof(ReadingWidthLabel),
         nameof(ReadingWidthMedium),
