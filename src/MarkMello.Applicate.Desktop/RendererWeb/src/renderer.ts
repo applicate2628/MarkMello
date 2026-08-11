@@ -6721,6 +6721,22 @@ document.addEventListener("DOMContentLoaded", () => {
       if (widthHandleDragging) {
         return;
       }
+      // Recovery door for the cold-start warm-up race: a phase-A refresh that
+      // lands BEFORE the warm-up frame measures the contain-intrinsic-size
+      // placeholders (~1089px), answers "not-scrollable", and latches
+      // minimapSourceReady=false — which shouldShowMinimap then treats as a
+      // permanent no. The growth to the real height is exactly the body-size
+      // change this observer already exists to catch (see the comment above),
+      // but both sinks below are viewport-only, so the correction was observed
+      // and discarded; the minimap stayed hidden until a width drag happened
+      // to re-enter via applyReadingPreferences.
+      // This owner self-gates on `minimapSourceReady || !allowed`, so with a
+      // live minimap it returns on its first line: the deliberate "resize does
+      // not rebuild content" decoupling below is preserved, and no per-tick
+      // rebuild appears while dragging the window. A successful build sets the
+      // flag (cloneDocumentForMinimap), so the body-class toggle it triggers
+      // re-enters here exactly once and then no-ops.
+      ensureDetailedMinimapContentForVisiblePath();
       // 100ms-debounced rebuild path stays as-is — it's already coarse.
       queueMinimapRefreshAfterLayoutSettles();
       // Synchronous-layout reads (updateWidthHandlePosition reads

@@ -6460,6 +6460,7 @@
         if (widthHandleDragging) {
           return;
         }
+        ensureDetailedMinimapContentForVisiblePath();
         queueMinimapRefreshAfterLayoutSettles();
         scheduleResizeReactions();
         invalidateSourceLineAnchors();
