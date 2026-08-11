@@ -1615,6 +1615,21 @@ function warmupSlice(): void {
     } else {
       warmupRunning = false;
       settleDocumentWarmupWaiters();
+      // The warm-up's terminal edge — reached on the frame AFTER the last block was
+      // realized (the slice that warms the last blocks sets scheduleNext, and the
+      // following slice exits on unwarmed.length === 0), which is exactly the frame
+      // on which the grown layout is readable. A producer completing, not a clock.
+      //
+      // This edge is ALSO reached on disarm (the !warmupAllowed return above), and
+      // warmupSlice does not run at all until warmupAllowed is raised
+      // (ensureDocumentWarmup, :1523-1527) — so it is a best-effort SECOND edge, never
+      // a replacement for the layout owner. Both are harmless: the sink re-derives
+      // from live state and self-gates, so a spurious call does nothing.
+      //
+      // What it buys is the case the layout owner structurally cannot serve: a height
+      // change swallowed by the widthHandleDragging gate at :6721, after which nothing
+      // re-asks until the next unrelated resize.
+      reconcileMinimapWithDocumentHeight();
     }
   }
 }
@@ -3333,38 +3348,118 @@ function getDocumentScrollMetrics(): { documentHeight: number; viewportHeight: n
   };
 }
 
-function shouldBuildDetailedMinimapContent(): { allowed: boolean; reason?: string; documentHeight: number } {
+// The warm-up's own pending predicate, spelled exactly as its two producers spell
+// it — waitForDocumentWarmup (:1512) and warmupSlice (:1583-1585). One spelling per
+// producer, so the producer cannot change its marker and leave this derivation
+// silently reading a class nobody sets. Pinned by
+// vitest/minimapReadinessInventory.test.ts.
+const UNREALIZED_BLOCK_SELECTOR = "body > main.mm-document > *:not(.mm-warmed)";
+const DOCUMENT_ROOT_SELECTOR = "body > main.mm-document";
+
+// REALIZED vs SETTLED. "Settled" — no producer will move the height again — is not
+// expressible: the lazy Mermaid IntersectionObserver renders diagrams on scroll for
+// the life of the document, so any wait on it would never end. "Realized" — every
+// top-level block has been laid out at least once — is a plain state read, and it is
+// the one the measured failure needs: before the warm-up runs, every top-level block
+// still stands in at its contain-intrinsic-size placeholder (renderer.css:388-391),
+// so root.scrollHeight is an ESTIMATE of this document, not a measurement of it.
+//
+// THE EMPTY-ROOT CASE IS NOT "REALIZED". `querySelector(UNREALIZED_BLOCK_SELECTOR)`
+// returns null for two structurally different states: every block is warmed, and
+// there are no blocks at all. Only the first is realization; the second is "there is
+// nothing to measure YET", which is the strongest possible form of unrealized.
+//
+// This is not hypothetical and it is not symmetry for its own sake. Cold-start
+// campaign, 2026-08-11, run new-01 on the document shell:
+//
+//   ms 3017.7  mm-minimap-refresh-skipped  not-scrollable  documentHeight 1235
+//   ms 3017.8  mm-load-document            htmlLength 30561
+//   ms 3018.7  mm-minimap-refresh-skipped  not-scrollable  documentHeight 1235
+//
+// The decisive refusal lands 0.1 ms BEFORE the document arrives, against an empty
+// main.mm-document — and a bare null-check read that emptiness as "measured" and
+// let the refusal latch. The refusal one frame later, with blocks present, was
+// correctly deferred. Three of three racing runs showed exactly this.
+function isDocumentExtentUnrealized(): boolean {
+  const documentRoot = document.querySelector(DOCUMENT_ROOT_SELECTOR);
+  if (documentRoot === null || documentRoot.firstElementChild === null) {
+    return true;
+  }
+  return document.querySelector(UNREALIZED_BLOCK_SELECTOR) !== null;
+}
+
+// Is a refusal about to be recorded as if it were final, against an estimate?
+//
+// Read ONLY on the refusal side of the two height comparisons, never above them and
+// never on the allow path. That placement is the whole design: on a document whose
+// placeholder total ALREADY exceeds the viewport (twenty top-level blocks estimate
+// 2400px against a ~1235px viewport) today's build is correct and immediate, and it
+// stays correct and immediate — this predicate is not even evaluated. Gating above
+// the comparisons instead would delay that build behind the whole warm-up, which is
+// a regression on "the minimap appears no later than today".
+//
+// `!minimapSourceReady` first, and not only because it is the cheaper test: it is
+// the condition under which a wrong "no" is TERMINAL (it latches the flag that
+// shouldShowMinimap :3879 reads as a permanent no). With a clone already built the
+// refusal is recoverable by the live predicate on the next visibility update, so
+// there is nothing to defer and behaviour stays byte-identical to today.
+function isMinimapRefusalProvisional(): boolean {
+  return !minimapSourceReady && isDocumentExtentUnrealized();
+}
+
+// `deferred` is REQUIRED, not optional: every return below has to state whether its
+// refusal was taken against a measurement, so a new branch cannot inherit "final" by
+// omission. The compiler holds that inventory (tsconfig: strict,
+// exactOptionalPropertyTypes, noUncheckedIndexedAccess).
+type MinimapBuildDecision = {
+  allowed: boolean;
+  reason?: string;
+  documentHeight: number;
+  deferred: boolean;
+};
+
+function shouldBuildDetailedMinimapContent(): MinimapBuildDecision {
   const source = document.querySelector<HTMLElement>(".mm-document");
   const { documentHeight, viewportHeight } = getDocumentScrollMetrics();
   if (!source) {
-    return { allowed: false, reason: "no-source", documentHeight };
+    return { allowed: false, reason: "no-source", documentHeight, deferred: false };
   }
 
   if (!hasReceivedHostPreferences) {
-    return { allowed: false, reason: "host-prefs-missing", documentHeight };
+    return { allowed: false, reason: "host-prefs-missing", documentHeight, deferred: false };
   }
 
   if (!viewerChromeEnabled) {
-    return { allowed: false, reason: "chrome-off", documentHeight };
+    return { allowed: false, reason: "chrome-off", documentHeight, deferred: false };
   }
 
   if (minimapMode === "off") {
-    return { allowed: false, reason: "mode-off", documentHeight };
+    return { allowed: false, reason: "mode-off", documentHeight, deferred: false };
   }
 
   if (!minimapPolicy) {
-    return { allowed: false, reason: "policy-missing", documentHeight };
+    return { allowed: false, reason: "policy-missing", documentHeight, deferred: false };
   }
 
   if (viewportHeight <= 0 || documentHeight <= viewportHeight) {
-    return { allowed: false, reason: "not-scrollable", documentHeight };
+    return {
+      allowed: false,
+      reason: "not-scrollable",
+      documentHeight,
+      deferred: isMinimapRefusalProvisional()
+    };
   }
 
   if (minimapMode === "auto" && documentHeight > minimapPolicy.maxDetailedDocumentHeight) {
-    return { allowed: false, reason: "auto-heavy", documentHeight };
+    return {
+      allowed: false,
+      reason: "auto-heavy",
+      documentHeight,
+      deferred: isMinimapRefusalProvisional()
+    };
   }
 
-  return { allowed: true, documentHeight };
+  return { allowed: true, documentHeight, deferred: false };
 }
 
 function isPolicyHeavyMinimapHeight(documentHeight: number): boolean {
@@ -3479,20 +3574,44 @@ function refreshMinimapContent(phase: "A" | "B" = "A"): void {
   }
   const buildDecision = shouldBuildDetailedMinimapContent();
   if (!buildDecision.allowed) {
-    minimapSourceReady = false;
-    minimapDocumentHeight = buildDecision.documentHeight;
+    // A DEFERRED refusal still refuses — the height genuinely says "no" right now,
+    // and answering anything else would be answering from the estimate. What it must
+    // not do is RECORD that answer as a measurement:
+    //
+    //   minimapSourceReady  is the latch shouldShowMinimap (:3879) treats as a
+    //                       permanent no, which is how a one-frame race became
+    //                       forever. Not written here; on this path it is already
+    //                       false (isMinimapRefusalProvisional requires it), so the
+    //                       skip is the contract, and the assignment was the fiction.
+    //   minimapDocumentHeight is what reaches the document-cache snapshot (:514) and
+    //                       feeds isPolicyHeavyMinimapDocument (:3001). Keeping the
+    //                       placeholder total out of it is what makes this contract
+    //                       subsume the cached-height record by DELETION rather than
+    //                       by a second mechanism.
+    //
+    // The content clear is NOT skipped. resetModuleGlobalsForLoadDocument
+    // (:5427-5430) sets minimapSourceReady=false without touching minimapContent, so
+    // after a document swap the mount still holds the PREVIOUS document's clone —
+    // "defer leaves the content empty anyway" is false, and skipping the clear would
+    // strand a foreign tree behind the hidden root.
+    if (!buildDecision.deferred) {
+      minimapSourceReady = false;
+      minimapDocumentHeight = buildDecision.documentHeight;
+    }
     minimapContent.replaceChildren();
     clearMinimapCloneReadCache();
     updateMinimapVisibility(true);
     emitMark("mm-minimap-refresh-skipped", {
       phase,
       reason: buildDecision.reason ?? "not-allowed",
-      documentHeight: buildDecision.documentHeight
+      documentHeight: buildDecision.documentHeight,
+      deferred: buildDecision.deferred
     });
     postPerfMark("mm-minimap-refresh-skipped", {
       phase,
       reason: buildDecision.reason ?? "not-allowed",
-      documentHeight: buildDecision.documentHeight
+      documentHeight: buildDecision.documentHeight,
+      deferred: buildDecision.deferred
     });
     return;
   }
@@ -3529,6 +3648,44 @@ function ensureDetailedMinimapContentForVisiblePath(phase: "A" | "B" = "A"): voi
     minimapContentRefreshTimer = undefined;
   }
   refreshMinimapContent(phase);
+}
+
+// THE SINK for "the document height may have moved". One owner, reached from the two
+// deterministic edges that can make it necessary — no timer, no poll, no third path:
+//
+//   * the layout owner — the ResizeObserver on main.mm-document (:6720), which is
+//     total over producers by construction: main.mm-document is the ONLY in-flow
+//     child of <body> (every other body child is out of flow, six append sites
+//     inventoried in vitest/minimapReadinessInventory.test.ts), so no producer can
+//     move root.scrollHeight without resizing it. Called BELOW the widthHandleDragging
+//     gate at :6721, so the drag path this observer deliberately keeps free of
+//     synchronous .mm-document geometry reads (see the comment at :6712-6714) gains
+//     exactly nothing;
+//   * the warm-up's own terminal frame (:1617), the frame after the last block was
+//     realized. That edge is a producer completing, not a clock.
+//
+// DECISION HALF (nothing built yet): re-ask through the existing self-gating owner.
+// Byte-identical to the bare call this replaced at :6739.
+//
+// VALUE HALF (a clone exists): minimapDocumentHeight is a measurement taken at build
+// time and has had no invalidation edge at all — the code names that gap itself at
+// :1021-1023. Refresh it only when the live range actually moved, in the same idiom
+// phase B already uses at :1024-1026. No clone rebuild, no replaceChildren, no DOM
+// walk.
+function reconcileMinimapWithDocumentHeight(): void {
+  if (!minimapSourceReady) {
+    ensureDetailedMinimapContentForVisiblePath();
+    return;
+  }
+
+  const root = document.scrollingElement ?? document.documentElement;
+  const liveDocumentHeight = root.scrollHeight;
+  if (liveDocumentHeight === minimapDocumentHeight) {
+    return;
+  }
+
+  minimapDocumentHeight = liveDocumentHeight;
+  invalidateMinimapCloneMeasuredGeometry();
 }
 
 function refreshInitialVisibleMinimapContent(): void {
@@ -6736,7 +6893,13 @@ document.addEventListener("DOMContentLoaded", () => {
       // rebuild appears while dragging the window. A successful build sets the
       // flag (cloneDocumentForMinimap), so the body-class toggle it triggers
       // re-enters here exactly once and then no-ops.
-      ensureDetailedMinimapContentForVisiblePath();
+      // Now reached through the single height sink, which adds the VALUE half the
+      // door never had: with a live minimap it refreshes the cached
+      // minimapDocumentHeight instead of returning, and it does so BEFORE
+      // scheduleResizeReactions() below, whose rAF calls
+      // updateWidthHandlePositionForCurrentLayout (:3004-3011) — the one cached-height
+      // consumer with no live fallback. Same tick, no added read at that consumer.
+      reconcileMinimapWithDocumentHeight();
       // 100ms-debounced rebuild path stays as-is — it's already coarse.
       queueMinimapRefreshAfterLayoutSettles();
       // Synchronous-layout reads (updateWidthHandlePosition reads

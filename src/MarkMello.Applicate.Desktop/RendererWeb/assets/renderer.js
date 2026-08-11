@@ -2881,6 +2881,7 @@
       } else {
         warmupRunning = false;
         settleDocumentWarmupWaiters();
+        reconcileMinimapWithDocumentHeight();
       }
     }
   }
@@ -4184,31 +4185,53 @@
       viewportHeight: root.clientHeight
     };
   }
+  var UNREALIZED_BLOCK_SELECTOR = "body > main.mm-document > *:not(.mm-warmed)";
+  var DOCUMENT_ROOT_SELECTOR = "body > main.mm-document";
+  function isDocumentExtentUnrealized() {
+    const documentRoot = document.querySelector(DOCUMENT_ROOT_SELECTOR);
+    if (documentRoot === null || documentRoot.firstElementChild === null) {
+      return true;
+    }
+    return document.querySelector(UNREALIZED_BLOCK_SELECTOR) !== null;
+  }
+  function isMinimapRefusalProvisional() {
+    return !minimapSourceReady && isDocumentExtentUnrealized();
+  }
   function shouldBuildDetailedMinimapContent() {
     const source = document.querySelector(".mm-document");
     const { documentHeight, viewportHeight } = getDocumentScrollMetrics();
     if (!source) {
-      return { allowed: false, reason: "no-source", documentHeight };
+      return { allowed: false, reason: "no-source", documentHeight, deferred: false };
     }
     if (!hasReceivedHostPreferences) {
-      return { allowed: false, reason: "host-prefs-missing", documentHeight };
+      return { allowed: false, reason: "host-prefs-missing", documentHeight, deferred: false };
     }
     if (!viewerChromeEnabled) {
-      return { allowed: false, reason: "chrome-off", documentHeight };
+      return { allowed: false, reason: "chrome-off", documentHeight, deferred: false };
     }
     if (minimapMode === "off") {
-      return { allowed: false, reason: "mode-off", documentHeight };
+      return { allowed: false, reason: "mode-off", documentHeight, deferred: false };
     }
     if (!minimapPolicy) {
-      return { allowed: false, reason: "policy-missing", documentHeight };
+      return { allowed: false, reason: "policy-missing", documentHeight, deferred: false };
     }
     if (viewportHeight <= 0 || documentHeight <= viewportHeight) {
-      return { allowed: false, reason: "not-scrollable", documentHeight };
+      return {
+        allowed: false,
+        reason: "not-scrollable",
+        documentHeight,
+        deferred: isMinimapRefusalProvisional()
+      };
     }
     if (minimapMode === "auto" && documentHeight > minimapPolicy.maxDetailedDocumentHeight) {
-      return { allowed: false, reason: "auto-heavy", documentHeight };
+      return {
+        allowed: false,
+        reason: "auto-heavy",
+        documentHeight,
+        deferred: isMinimapRefusalProvisional()
+      };
     }
-    return { allowed: true, documentHeight };
+    return { allowed: true, documentHeight, deferred: false };
   }
   function isPolicyHeavyMinimapHeight(documentHeight) {
     return minimapPolicy !== null && documentHeight > minimapPolicy.maxDetailedDocumentHeight;
@@ -4286,20 +4309,24 @@
     }
     const buildDecision = shouldBuildDetailedMinimapContent();
     if (!buildDecision.allowed) {
-      minimapSourceReady = false;
-      minimapDocumentHeight = buildDecision.documentHeight;
+      if (!buildDecision.deferred) {
+        minimapSourceReady = false;
+        minimapDocumentHeight = buildDecision.documentHeight;
+      }
       minimapContent.replaceChildren();
       clearMinimapCloneReadCache();
       updateMinimapVisibility(true);
       emitMark("mm-minimap-refresh-skipped", {
         phase,
         reason: buildDecision.reason ?? "not-allowed",
-        documentHeight: buildDecision.documentHeight
+        documentHeight: buildDecision.documentHeight,
+        deferred: buildDecision.deferred
       });
       postPerfMark("mm-minimap-refresh-skipped", {
         phase,
         reason: buildDecision.reason ?? "not-allowed",
-        documentHeight: buildDecision.documentHeight
+        documentHeight: buildDecision.documentHeight,
+        deferred: buildDecision.deferred
       });
       return;
     }
@@ -4332,6 +4359,19 @@
       minimapContentRefreshTimer = void 0;
     }
     refreshMinimapContent(phase);
+  }
+  function reconcileMinimapWithDocumentHeight() {
+    if (!minimapSourceReady) {
+      ensureDetailedMinimapContentForVisiblePath();
+      return;
+    }
+    const root = document.scrollingElement ?? document.documentElement;
+    const liveDocumentHeight = root.scrollHeight;
+    if (liveDocumentHeight === minimapDocumentHeight) {
+      return;
+    }
+    minimapDocumentHeight = liveDocumentHeight;
+    invalidateMinimapCloneMeasuredGeometry();
   }
   function refreshInitialVisibleMinimapContent() {
     if (!minimapSourceReady) {
@@ -6460,7 +6500,7 @@
         if (widthHandleDragging) {
           return;
         }
-        ensureDetailedMinimapContentForVisiblePath();
+        reconcileMinimapWithDocumentHeight();
         queueMinimapRefreshAfterLayoutSettles();
         scheduleResizeReactions();
         invalidateSourceLineAnchors();
