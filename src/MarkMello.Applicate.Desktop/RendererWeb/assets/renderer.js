@@ -1836,15 +1836,16 @@
   }
 
   // RendererWeb/src/minimapCache.ts
-  function captureMinimapSnapshot(input) {
+  function extractMinimapSnapshot(input) {
     if (!input.minimapContent || input.minimapContent.childNodes.length === 0) {
       return null;
     }
     const nodes = Array.from(input.minimapContent.childNodes);
     const content = input.ownerDocument.createDocumentFragment();
-    content.append(...nodes.map((node) => node.cloneNode(true)));
+    content.append(...nodes);
     return {
       content,
+      consumed: false,
       documentHeight: input.documentHeight,
       lastPostedState: { ...input.lastPostedState },
       contentStyle: {
@@ -1858,11 +1859,15 @@
     };
   }
   function restoreMinimapSnapshot(snapshot, input) {
+    if (snapshot.consumed) {
+      throw new Error("restoreMinimapSnapshot: snapshot already adopted \u2014 its content fragment is empty.");
+    }
     if (!input.minimapContent) {
       return null;
     }
     const contentNodeCount = snapshot.content.childNodes.length;
-    input.minimapContent.replaceChildren(snapshot.content.cloneNode(true));
+    snapshot.consumed = true;
+    input.minimapContent.replaceChildren(snapshot.content);
     input.minimapContent.style.width = snapshot.contentStyle.width;
     input.minimapContent.style.transform = snapshot.contentStyle.transform;
     if (input.minimapViewport) {
@@ -2161,7 +2166,7 @@
         node.classList.remove("mm-warmed");
       }
     }
-    const minimapSnapshot = captureMinimapSnapshot({
+    const minimapSnapshot = extractMinimapSnapshot({
       ownerDocument: document,
       minimapContent,
       minimapViewport,

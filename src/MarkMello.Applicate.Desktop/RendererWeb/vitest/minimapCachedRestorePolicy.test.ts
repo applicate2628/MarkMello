@@ -204,7 +204,7 @@ describe("cached minimap restore consults the content-build policy", () => {
     await new Promise(resolve => setTimeout(resolve, 700));
     flushQueuedRafs();
     // Precondition: a clone really exists, so the snapshot capture has something to take.
-    // captureMinimapSnapshot returns null on an empty mount, which would make every
+    // extractMinimapSnapshot returns null on an empty mount, which would make every
     // assertion below vacuous.
     expect(document.querySelector(".mm-minimap-content .mm-document")).not.toBeNull();
     expect(minimapContentChildCount()).toBeGreaterThan(0);

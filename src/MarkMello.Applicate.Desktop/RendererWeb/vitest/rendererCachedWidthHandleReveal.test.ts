@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // it the restore leaves the handle hidden.
 //
 // The case pinned here is a restore whose cached entry carries NO minimap
-// snapshot: `captureMinimapSnapshot` returns null for an empty minimap
+// snapshot: `extractMinimapSnapshot` returns null for an empty minimap
 // content, which is what `refreshMinimapContent` leaves behind whenever
 // `shouldBuildDetailedMinimapContent` is not allowed (minimap off,
 // non-scrollable document, or auto-heavy). That is the sub-path with nothing

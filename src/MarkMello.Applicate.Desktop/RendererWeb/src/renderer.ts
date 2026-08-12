@@ -49,7 +49,7 @@ import {
   type SourceLineAnchor
 } from "./sourceLineSync";
 import {
-  captureMinimapSnapshot,
+  extractMinimapSnapshot,
   restoreMinimapSnapshot,
   type CachedMinimapSnapshot
 } from "./minimapCache";
@@ -527,7 +527,10 @@ function preserveCurrentProcessedDocument(pinnedIncomingKey?: string | null): vo
       node.classList.remove("mm-warmed");
     }
   }
-  const minimapSnapshot = captureMinimapSnapshot({
+  // EMPTIES the live minimap mount — same contract as the `main.mm-document` move
+  // above, and safe for the same reason: every path past this point rewrites the mount
+  // wholesale before anything reads it (see extractMinimapSnapshot's own note).
+  const minimapSnapshot = extractMinimapSnapshot({
     ownerDocument: document,
     minimapContent,
     minimapViewport,
@@ -537,9 +540,10 @@ function preserveCurrentProcessedDocument(pinnedIncomingKey?: string | null): vo
   // An entry that also carries a minimap snapshot holds a second complete
   // structural duplicate of the same tree: `cloneDocumentForMinimap` deep-copies
   // `.mm-document`, `sanitizeMinimapCloneTree` only edits attributes and never
-  // removes nodes, and `captureMinimapSnapshot` (minimapCache.ts) deep-copies
-  // that again into the snapshot fragment. So the snapshot doubles the entry's
-  // real cost.
+  // removes nodes, and `extractMinimapSnapshot` (minimapCache.ts) moves that
+  // clone into the snapshot fragment. Extraction changed who OWNS that tree, not
+  // how many trees this entry retains — it still holds the document fragment AND
+  // the minimap clone. So the snapshot still doubles the entry's real cost.
   const weight = elementCount * (minimapSnapshot ? 2 : 1);
   processedDocumentCache.delete(cacheKey);
   processedDocumentCache.set(cacheKey, {
