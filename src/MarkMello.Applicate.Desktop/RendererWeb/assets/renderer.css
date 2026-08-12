@@ -720,6 +720,13 @@ img {
   color: color-mix(in srgb, var(--mm-document-text) 72%, transparent);
 }
 
+/* `margin: 0` is the only declaration here that wins on its own: it outranks
+   `.mm-document { margin: 0 auto }` (0,1,0). `padding` and `max-width` do NOT —
+   `body.mm-has-minimap .mm-document` above is (0,2,1) against this rule's (0,2,0)
+   and neither carries !important, so it reinstates both on the clone. Both are
+   therefore pinned INLINE on the clone by cloneDocumentForMinimap, which is what
+   actually holds them; these two declarations only state the intent. Do not read
+   them as the mechanism. */
 .mm-minimap-content .mm-document {
   margin: 0;
   padding: 0;

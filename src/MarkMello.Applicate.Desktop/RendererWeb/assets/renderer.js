@@ -3845,6 +3845,12 @@
     const parsed = Number.parseFloat(value ?? "");
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   }
+  function readDocumentMaxWidthDeclaration() {
+    return resolveLiveDocumentRoot(document)?.style.getPropertyValue("--mm-document-max-width") ?? "";
+  }
+  function writeDocumentMaxWidthDeclaration(maxWidthPx) {
+    resolveLiveDocumentRoot(document)?.style.setProperty("--mm-document-max-width", `${maxWidthPx}px`);
+  }
   function ensureWidthHandle() {
     if (widthHandleRoot) {
       return;
@@ -3911,9 +3917,7 @@
     const hitArea = readRootPixelVariable("--mm-width-handle-hit-area", 24);
     const basePadding = readRootPixelVariable("--mm-document-base-padding-x", 72);
     const minimapReservedWidth = minimapVisible ? readConfiguredMinimapReservedWidth() : 0;
-    const inlineMaxWidth = Number.parseFloat(
-      document.documentElement.style.getPropertyValue("--mm-document-max-width")
-    );
+    const inlineMaxWidth = Number.parseFloat(readDocumentMaxWidthDeclaration());
     const documentMaxWidth = Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0 ? inlineMaxWidth : lastAppliedReadingPreferences?.maxWidth ?? readRootPixelVariable("--mm-document-max-width", 820);
     const borderBoxWidth = Math.min(
       Math.max(0, window.innerWidth),
@@ -3930,9 +3934,7 @@
     widthHandleRoot.style.left = `${Math.round(clampedLeft)}px`;
   }
   function readDocumentMaxWidthFromCssModel() {
-    const inlineMaxWidth = Number.parseFloat(
-      document.documentElement.style.getPropertyValue("--mm-document-max-width")
-    );
+    const inlineMaxWidth = Number.parseFloat(readDocumentMaxWidthDeclaration());
     return Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0 ? inlineMaxWidth : lastAppliedReadingPreferences?.maxWidth ?? readRootPixelVariable("--mm-document-max-width", 820);
   }
   function calculateDocumentContentWidthFromCssModel(minimapVisible) {
@@ -4023,9 +4025,7 @@
     widthHandleDragging = true;
     widthHandleStartClientX = event.clientX;
     pendingWidthDragDeltaX = 0;
-    const inlineMaxWidth = parseFloat(
-      document.documentElement.style.getPropertyValue("--mm-document-max-width")
-    );
+    const inlineMaxWidth = parseFloat(readDocumentMaxWidthDeclaration());
     widthHandleStartMaxWidth = Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0 ? inlineMaxWidth : lastAppliedReadingPreferences?.maxWidth ?? 720;
     captureWidthHandleDragGeometry();
     resetWidthDragPerf(widthHandleStartMaxWidth);
@@ -4062,7 +4062,7 @@
       const applyStart = typeof performance !== "undefined" ? performance.now() : void 0;
       const previewMaxWidth = Math.max(hostMinMaxWidth, widthHandleStartMaxWidth + 2 * pendingWidthDragDeltaX);
       widthDragPerfLastMaxWidth = previewMaxWidth;
-      document.documentElement.style.setProperty("--mm-document-max-width", `${previewMaxWidth}px`);
+      writeDocumentMaxWidthDeclaration(previewMaxWidth);
       updateWidthHandleDragPreviewPosition(previewMaxWidth);
       if (applyStart !== void 0 && typeof performance !== "undefined") {
         const duration = Math.max(0, performance.now() - applyStart);
@@ -4086,9 +4086,7 @@
     } catch {
     }
     if (lastAppliedReadingPreferences !== null) {
-      const inlineMaxWidth = parseFloat(
-        document.documentElement.style.getPropertyValue("--mm-document-max-width")
-      );
+      const inlineMaxWidth = parseFloat(readDocumentMaxWidthDeclaration());
       if (Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0) {
         lastAppliedReadingPreferences = {
           ...lastAppliedReadingPreferences,
@@ -4115,9 +4113,7 @@
       widthHandleRoot.style.transform = "";
     }
     if (lastAppliedReadingPreferences !== null) {
-      const inlineMaxWidth = parseFloat(
-        document.documentElement.style.getPropertyValue("--mm-document-max-width")
-      );
+      const inlineMaxWidth = parseFloat(readDocumentMaxWidthDeclaration());
       if (Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0) {
         lastAppliedReadingPreferences = {
           ...lastAppliedReadingPreferences,
@@ -4281,6 +4277,7 @@
     clone.style.paddingRight = "0";
     clone.style.paddingBottom = sourceStyle.paddingBottom;
     clone.style.paddingLeft = "0";
+    clone.style.maxWidth = "none";
     sanitizeMinimapCloneTree(clone);
     return clone;
   }
@@ -5229,7 +5226,7 @@
     if (fontSizeChanged) root.style.setProperty("--mm-document-font-size", `${next.fontSize}px`);
     if (lineHeightChanged) root.style.setProperty("--mm-document-line-height", `${next.lineHeight}`);
     if (maxWidthChanged && !widthHandleDragging) {
-      root.style.setProperty("--mm-document-max-width", `${next.maxWidth}px`);
+      writeDocumentMaxWidthDeclaration(next.maxWidth);
     }
     if (minimapModeChanged) minimapMode = next.minimapMode;
     if (viewerChromeChanged) {

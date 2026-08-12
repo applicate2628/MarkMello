@@ -2913,6 +2913,51 @@ function readPixelValue(value: string | null | undefined): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+// THE DECLARATION SITE of --mm-document-max-width, and its single owner. Every
+// runtime read and write of the property goes through this pair; no caller names
+// the element itself.
+//
+// The property is declared on the LIVE document root (`body > main.mm-document`)
+// rather than on document.documentElement, because that element is its ONLY
+// consumer. Three rules read it and all three select the live root: renderer.css:370
+// (`.mm-document`), renderer.css:375-378 (`body.mm-has-minimap .mm-document`), and
+// the print rule at renderer.css:94-101 (`body > main.mm-document`). A var() is
+// substituted from the computed value on the element the rule matched, so all three
+// resolve from this inline declaration.
+//
+// WHY IT MOVED. --mm-document-max-width is an UNREGISTERED custom property, so
+// mutating it on an element rewrites the inherited-variable map that every
+// descendant's ComputedStyle carries. The multiplier is INHERITANCE, not var()
+// usage: an element that never reads the variable is walked anyway. Chromium
+// third_party/blink/renderer/core/style/computed_style.cc,
+// ComputeDifferenceIgnoringInheritedFirstLineStyle, returns kInherited or
+// kIndependentInherited when inherited variables differ, and computed_style.h
+// documents the latter as "Inherited properties are different which means we need
+// to recalc style for children" — both branches descend into children. The natural
+// assumption is the opposite, and that assumption is what kept this cost invisible.
+//
+// On a heavy document the DOM is two same-sized halves, the live document and the
+// minimap's 1:1 clone of it, so a write on the root dirtied both. Measured on the
+// live application via CDP: one write cost 247,599 element recalcs in 3 passes from
+// the root against 123,793 in 1 pass from here — 123,806 fewer elements, exactly
+// 50.0% — with the clone's computed max-width unchanged.
+//
+// The clone consequently STOPS following this property, which is deliberate and is
+// not left to silence. Its wrap is governed by minimapContent.style.width, which
+// updateMinimapViewportCore writes on every viewport update through both of its
+// branches, and cloneDocumentForMinimap pins the clone's own max-width to `none` so
+// nothing else can bind it. Both halves are pinned by
+// vitest/documentMaxWidthDeclaration.test.ts: if a future change stops writing that
+// width, the clone's wrap loses its governor and the suite goes red rather than
+// shipping a silently mis-wrapped minimap.
+function readDocumentMaxWidthDeclaration(): string {
+  return resolveLiveDocumentRoot(document)?.style.getPropertyValue("--mm-document-max-width") ?? "";
+}
+
+function writeDocumentMaxWidthDeclaration(maxWidthPx: number): void {
+  resolveLiveDocumentRoot(document)?.style.setProperty("--mm-document-max-width", `${maxWidthPx}px`);
+}
+
 function ensureWidthHandle(): void {
   if (widthHandleRoot) {
     return;
@@ -2996,9 +3041,7 @@ function updateWidthHandlePositionFromCssModel(minimapVisible: boolean): void {
   const hitArea = readRootPixelVariable("--mm-width-handle-hit-area", 24);
   const basePadding = readRootPixelVariable("--mm-document-base-padding-x", 72);
   const minimapReservedWidth = minimapVisible ? readConfiguredMinimapReservedWidth() : 0;
-  const inlineMaxWidth = Number.parseFloat(
-    document.documentElement.style.getPropertyValue("--mm-document-max-width")
-  );
+  const inlineMaxWidth = Number.parseFloat(readDocumentMaxWidthDeclaration());
   const documentMaxWidth = Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0
     ? inlineMaxWidth
     : (lastAppliedReadingPreferences?.maxWidth ?? readRootPixelVariable("--mm-document-max-width", 820));
@@ -3018,9 +3061,7 @@ function updateWidthHandlePositionFromCssModel(minimapVisible: boolean): void {
 }
 
 function readDocumentMaxWidthFromCssModel(): number {
-  const inlineMaxWidth = Number.parseFloat(
-    document.documentElement.style.getPropertyValue("--mm-document-max-width")
-  );
+  const inlineMaxWidth = Number.parseFloat(readDocumentMaxWidthDeclaration());
   return Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0
     ? inlineMaxWidth
     : (lastAppliedReadingPreferences?.maxWidth ?? readRootPixelVariable("--mm-document-max-width", 820));
@@ -3133,9 +3174,7 @@ function handleWidthHandlePointerDown(event: PointerEvent): void {
   pendingWidthDragDeltaX = 0;
   // Snapshot current maxWidth for local live-preview during drag. Read from
   // the inline style if set, else fall back to last applied prefs.
-  const inlineMaxWidth = parseFloat(
-    document.documentElement.style.getPropertyValue("--mm-document-max-width")
-  );
+  const inlineMaxWidth = parseFloat(readDocumentMaxWidthDeclaration());
   widthHandleStartMaxWidth = Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0
     ? inlineMaxWidth
     : (lastAppliedReadingPreferences?.maxWidth ?? 720);
@@ -3189,7 +3228,7 @@ function scheduleWidthDragApply(): void {
     const applyStart = typeof performance !== "undefined" ? performance.now() : undefined;
     const previewMaxWidth = Math.max(hostMinMaxWidth, widthHandleStartMaxWidth + 2 * pendingWidthDragDeltaX);
     widthDragPerfLastMaxWidth = previewMaxWidth;
-    document.documentElement.style.setProperty("--mm-document-max-width", `${previewMaxWidth}px`);
+    writeDocumentMaxWidthDeclaration(previewMaxWidth);
     // Keep drag JS under the 100ms budget: do not read .mm-document geometry
     // after changing --mm-document-max-width. That forced Chromium to lay out
     // the heavy document inside this frame. The handle follows the preferred
@@ -3234,9 +3273,7 @@ function handleWidthHandlePointerUp(event: PointerEvent): void {
   // 320, flushPendingReadingPreferences thinks "no change", CSS var stays
   // at 200 while host thinks it's at 320 — handle/document desync.
   if (lastAppliedReadingPreferences !== null) {
-    const inlineMaxWidth = parseFloat(
-      document.documentElement.style.getPropertyValue("--mm-document-max-width")
-    );
+    const inlineMaxWidth = parseFloat(readDocumentMaxWidthDeclaration());
     if (Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0) {
       lastAppliedReadingPreferences = {
         ...lastAppliedReadingPreferences,
@@ -3246,8 +3283,10 @@ function handleWidthHandlePointerUp(event: PointerEvent): void {
   }
   updateWidthHandlePosition();
   // Cheap viewport-only update — no full re-clone. Width drag changes only
-  // the document's wrap width, not its CONTENT. The minimap clone has CSS
-  // max-width:none and padding:0; its wrap follows minimapContent.style.width
+  // the document's wrap width, not its CONTENT. The minimap clone has
+  // max-width:none and padding:0 — pinned INLINE by cloneDocumentForMinimap, not
+  // by renderer.css:723-727, which is outranked for both (see the pin for the
+  // specificity); its wrap follows minimapContent.style.width
   // which updateMinimapViewport sets to the now-current source.clientWidth.
   // So the clone re-wraps to match the new source layout automatically — no
   // cloneNode needed. Saves ~50-100ms per drag-end on heavy formula docs.
@@ -3274,9 +3313,7 @@ function cancelWidthHandleDrag(): void {
   }
   // Same state-sync rationale as handleWidthHandlePointerUp.
   if (lastAppliedReadingPreferences !== null) {
-    const inlineMaxWidth = parseFloat(
-      document.documentElement.style.getPropertyValue("--mm-document-max-width")
-    );
+    const inlineMaxWidth = parseFloat(readDocumentMaxWidthDeclaration());
     if (Number.isFinite(inlineMaxWidth) && inlineMaxWidth > 0) {
       lastAppliedReadingPreferences = {
         ...lastAppliedReadingPreferences,
@@ -3530,6 +3567,29 @@ function cloneDocumentForMinimap(): HTMLElement | null {
   clone.style.paddingRight = "0";
   clone.style.paddingBottom = sourceStyle.paddingBottom;
   clone.style.paddingLeft = "0";
+  // The clone is not bound by the reading width — its wrap is governed by
+  // minimapContent.style.width. renderer.css:723-727 declares that
+  // (`.mm-minimap-content .mm-document { max-width: none }`) but does not achieve
+  // it: `body.mm-has-minimap .mm-document` (renderer.css:375-378) is specificity
+  // (0,2,1) against (0,2,0), neither carries !important, and mm-has-minimap is live
+  // on document.body whenever there is a minimap — so the clone was silently
+  // reinstated at calc(--mm-document-max-width + --mm-minimap-width +
+  // --mm-minimap-gap * 2). Measured on the live application: the clone's computed
+  // max-width read 1645.6px, exactly 1477.6 + 136 + 2*16, not `none`.
+  //
+  // The padding half of the same contract survived only because it is pinned
+  // inline, two lines above; max-width never was. Pin it the same way — inline beats
+  // both rules — so the declaration the clone path already depends on is true.
+  //
+  // WHY THIS CHANGES NOTHING TODAY, stated precisely: not "the inline width wins"
+  // (it does not — width and max-width are different properties and max-width still
+  // binds), but MEASURED SLACK. The clone is laid out at minimapContent.style.width,
+  // 1333.6px, against a computed max-width of 1645.6px: 312px of headroom, so the
+  // max-width never engages. A pixel diff of the rendered minimap across this pin
+  // returned 0 differing pixels of 132,600 on a policy-heavy document and on a light
+  // one. The pin removes a latent binding rather than changing a live one — and if
+  // the slack ever closes, `none` is the behaviour the code already claims.
+  clone.style.maxWidth = "none";
   // Single tree walk: id-strip + interactive-disable per node. Aria/role/name/for
   // scrubbing dropped — the clone is already inert + aria-hidden, so per-node
   // aria attributes have no a11y effect. On a 138-formula doc KaTeX produces
@@ -5094,8 +5154,10 @@ function publishReadingPreferences(next: AppliedReadingPreferences): void {
   if (lineHeightChanged) root.style.setProperty("--mm-document-line-height", `${next.lineHeight}`);
   // Width drag owns its own local preview via handleWidthHandlePointerMove;
   // skip applying host's echo during drag so the column doesn't snap.
+  // Not `root`: --mm-document-max-width is declared on the live document root, its
+  // only consumer. See readDocumentMaxWidthDeclaration for why.
   if (maxWidthChanged && !widthHandleDragging) {
-    root.style.setProperty("--mm-document-max-width", `${next.maxWidth}px`);
+    writeDocumentMaxWidthDeclaration(next.maxWidth);
   }
   if (minimapModeChanged) minimapMode = next.minimapMode;
   if (viewerChromeChanged) {

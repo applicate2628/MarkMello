@@ -87,7 +87,6 @@ function installVisualFixture(): void {
   document.documentElement.setAttribute("data-mm-chrome", "on");
   document.documentElement.style.setProperty("--mm-document-font-size", "21px");
   document.documentElement.style.setProperty("--mm-document-line-height", "1.8");
-  document.documentElement.style.setProperty("--mm-document-max-width", "940px");
   document.documentElement.innerHTML = `
     <head>
       <meta charset="utf-8">
@@ -121,6 +120,13 @@ function installVisualFixture(): void {
       <div class="mm-mode-reveal-shield">cover</div>
       <div class="mm-document-reveal-shield">cover</div>
     </body>`;
+  // Declared on the LIVE DOCUMENT ROOT, which is where the renderer's own writers
+  // put it (readDocumentMaxWidthDeclaration) — so it has to be set after the markup
+  // above creates that element, not alongside the documentElement properties. The
+  // export path clones the whole tree, so this exercises the same question the
+  // documentElement assertion used to: does the declaration survive the capture?
+  document.querySelector<HTMLElement>("body > main.mm-document")!
+    .style.setProperty("--mm-document-max-width", "940px");
 }
 
 afterEach(() => {
@@ -146,7 +152,13 @@ describe("rendered HTML snapshot", () => {
       .toBe("var(--mm-document-font-family-sans)");
     expect(parsed.documentElement.style.getPropertyValue("--mm-document-font-size")).toBe("21px");
     expect(parsed.documentElement.style.getPropertyValue("--mm-document-line-height")).toBe("1.8");
-    expect(parsed.documentElement.style.getPropertyValue("--mm-document-max-width")).toBe("940px");
+    // On the live document root, not on documentElement — the export clones the
+    // whole tree, so an inline declaration one level down survives the capture just
+    // as a root one did, and the exported file therefore still opens at the width
+    // the reader saw.
+    expect(parsed.querySelector<HTMLElement>("body > main.mm-document")
+      ?.style.getPropertyValue("--mm-document-max-width")).toBe("940px");
+    expect(parsed.documentElement.style.getPropertyValue("--mm-document-max-width")).toBe("");
     // 2 inlined asset stylesheets (renderer.css + katex.css) + 1 export-only
     // scrollbar-restore style injected by enableStandaloneScrollbar (the app hides the
     // native scrollbar because the Avalonia host draws its own overlay; a saved file has

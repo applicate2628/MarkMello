@@ -183,8 +183,14 @@ describe("reading preferences delivered in the same task as the load", () => {
     // decided against the DEFAULT minimapMode/viewerChromeEnabled rather than
     // the host's.
     const root = document.documentElement;
+    // The column width is declared on the LIVE DOCUMENT ROOT, not on the root
+    // element — it is an unregistered custom property whose only consumer is that
+    // element, and declaring it on documentElement rebuilt the ComputedStyle of the
+    // minimap's whole 1:1 clone as well. See readDocumentMaxWidthDeclaration.
+    // The other two below stay on documentElement; only this one moved.
     expect(
-      root.style.getPropertyValue("--mm-document-max-width"),
+      document.querySelector<HTMLElement>("body > main.mm-document")
+        ?.style.getPropertyValue("--mm-document-max-width"),
       "the host's column width must be applied in the task the message arrived in"
     ).toBe("813px");
     expect(
