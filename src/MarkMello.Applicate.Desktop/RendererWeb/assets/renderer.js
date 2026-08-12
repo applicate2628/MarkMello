@@ -5616,6 +5616,7 @@
       return;
     }
     if (message.type === "document-reveal-prepare") {
+      postPerfMark("mm-document-reveal-prepare-received", { t: perfMarkTime() });
       prepareDocumentReveal(message.durationMs, message.theme);
       return;
     }

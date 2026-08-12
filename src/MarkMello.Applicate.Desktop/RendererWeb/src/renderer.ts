@@ -5654,6 +5654,25 @@ function handleHostMessage(raw: unknown): void {
   }
 
   if (message.type === "document-reveal-prepare") {
+    // DIAGNOSTIC (2026-08-12 warm-tab A/B split). Receipt instant of the
+    // message whose host-side post is bracketed by
+    // host-document-reveal-prepare-post-begin/-end. The pair splits the
+    // formerly opaque gap that ends at mm-document-reveal-shield-created into
+    // "host had not posted yet" versus "renderer had not drained its queue
+    // yet" -- the ambiguity that made the next fix unassignable to C# or TS.
+    //
+    // Carries `t` (perfMarkTime, the renderer's own performance.now()) for the
+    // reason spelled out at perfMarkTime's definition: the host stamps this
+    // line with its ARRIVAL time, so a stalled pump would bunch it against
+    // later marks. `t` makes renderer-clock spans against the other
+    // t-carrying marks of the SAME shell readable without the hop, and
+    // (host ms - t) isolates the hop itself.
+    //
+    // Scoped to this one message type deliberately: a mark at the top of
+    // handleHostMessage would fire for every inbound message and add an IPC
+    // post to a genuinely hot path. The ladder walk it therefore excludes is
+    // a handful of string compares.
+    postPerfMark("mm-document-reveal-prepare-received", { t: perfMarkTime() });
     prepareDocumentReveal(message.durationMs, message.theme);
     return;
   }

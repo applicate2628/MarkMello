@@ -1,5 +1,6 @@
 using System;
 using Avalonia.Controls;
+using MarkMello.Applicate.Desktop.Diagnostics;
 using MarkMello.Domain;
 
 namespace MarkMello.Applicate.Desktop.Rendering;
@@ -233,9 +234,33 @@ internal sealed class SharedWebViewHostRevealIntents(IApplicateModeTransactionHo
         => RequireEndpoint().PostRendererRevealMessage(
             BuildModeRevealStartMessage(ToRendererDurationMs(duration)));
 
+    // DIAGNOSTIC BRACKET (2026-08-12 warm-tab A/B split). The single largest
+    // component of segment A is the gap
+    //   minimap-state-reemit-skipped-not-loaded (host)
+    //     -> mm-document-reveal-shield-created (renderer),
+    // and no existing mark says whether that time is HOST work before the post
+    // or a BUSY RENDERER that has not drained its queue yet. These two markers
+    // pin the host end of the boundary: -post-begin is the last host instant
+    // before the message leaves, -post-end reports the synchronous cost of the
+    // post itself (PostWebMessageAsJson is a blocking COM call, so a saturated
+    // renderer UI thread could stall it here and be misread as transit).
+    // The renderer end is mm-document-reveal-prepare-received in renderer.ts.
+    // Both are ApplicateTrace.DiagMs -> StartupMarkEmitter.Emit, which is NOT
+    // [Conditional("DEBUG")], so they survive a Release profile.
+    //
+    // The posting statement below is byte-identical to the expression body it
+    // replaced: same receiver, same argument, same evaluation order.
     public void PrepareDocumentRendererReveal(TimeSpan duration)
-        => RequireEndpoint().PostRendererRevealMessage(
+    {
+        ApplicateTrace.DiagMs("pane-seq", "host-document-reveal-prepare-post-begin");
+        var postStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        RequireEndpoint().PostRendererRevealMessage(
             BuildDocumentRevealPrepareMessage(ToRendererDurationMs(duration), RequireEndpoint().RendererThemeName));
+        ApplicateTrace.DiagMs(
+            "pane-seq",
+            "host-document-reveal-prepare-post-end",
+            $"elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(postStart).TotalMilliseconds:F2}");
+    }
 
     public void StartDocumentRendererReveal(TimeSpan duration)
         => RequireEndpoint().PostRendererRevealMessage(

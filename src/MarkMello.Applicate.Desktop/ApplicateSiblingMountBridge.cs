@@ -230,6 +230,25 @@ internal sealed class ApplicateSiblingMountBridge : IDisposable
         }
         var elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         ApplicateTrace.ModeToggle($"Reconcile out: elapsed={elapsedMs:F2}ms sessionChanged={sessionChanged}");
+        // DIAGNOSTIC (2026-08-12 warm-tab A/B split). The line above already
+        // measures this frame, but ApplicateTrace.ModeToggle is
+        // [Conditional("DEBUG")] -- the call is deleted from a Release build,
+        // which is exactly why a Release profile has never been able to say
+        // when the host's synchronous switch frame ENDS. bridge-reconcile-enter
+        // (Release-visible, above) marks the start and had no counterpart.
+        //
+        // This closes that pair on the always-on emitter, so the host's own
+        // work is bounded from the outside: if this lands early while
+        // mm-document-reveal-shield-created is still far away, the remaining
+        // time cannot be host work on this stack. Reuses the elapsedMs already
+        // computed for the line above -- no second measurement.
+        //
+        // Both returns in this method are ABOVE bridge-reconcile-enter, so
+        // enter and exit are emitted as a pair or not at all.
+        ApplicateTrace.DiagMs(
+            "pane-seq",
+            "bridge-reconcile-exit",
+            $"elapsedMs={elapsedMs:F2} sessionChanged={sessionChanged}");
     }
 
     private bool TryReconcileTransactionalModeSwitch(
