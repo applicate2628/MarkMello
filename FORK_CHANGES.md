@@ -69,6 +69,68 @@ This fork keeps upstream MarkMello source files unchanged. Fork-specific behavio
   - **`layout-ready` does not mean the document has settled.** It means the *initially visible* math reached a terminal state **or a 1200 ms timeout expired**, fonts were awaited for at most 250 ms, and two frames were awaited or a 120 ms fallback fired. Mermaid and syntax highlighting are explicitly deferred past it — for documents that contain them the host holds the reveal separately, on `post-ready-enhancements-complete`; for documents that do not, the reveal happens on `layout-ready` alone.
 - The document body's own hide is the host's shield, so the minimap's cloned `.mm-document` subtree is unaffected either way; the clone always renders at full opacity inside the minimap container.
 
+## Release Scope (v0.3.35-applicate)
+
+- **A width drag can no longer silently destroy your configured reading width.** Dragging the handle once, in a
+  window narrower than your configured width, replaced that width with a smaller number — permanently, with no
+  undo and no notice. A configured 4000 became 600 in the test that reproduced it. The application was storing
+  the number it had CLIPPED to fit the current window, not the number you asked for, so a temporarily narrow
+  window overwrote a preference meant to outlive it. It now stores a width only when that width is one this
+  window could actually show AND the gesture happened in an honest coordinate system — so no number you never
+  saw reaches your settings.
+- **The reading width can now be typed.** The width row offered three presets and a read-only number, so the
+  drag handle was the only way to express any other width — and a width lost to a drag could not be typed back.
+  There is now a numeric entry, writing through the same path the preset buttons use.
+- **The minimap no longer stays missing when a document is opened before it has unfolded.** Companion to the
+  0.3.34 fix, and the structural half of it. The application asks "is this document tall enough to need a
+  minimap?" — and before the document unfolds, every block still reports a placeholder height, so a document
+  about to be sixty times taller could confidently answer "nothing to scroll". 0.3.34 added a way to recover
+  from that answer; this release stops it being given.
+- **Switching back to a document no longer restores a minimap you had turned off.** Every other place that
+  builds the minimap asks the policy first; the path that restores a cached one did not. So a minimap captured
+  while the setting was on came back under a setting that was off — and the application reserved 168 pixels of
+  window width for a minimap that was not there.
+- **The document column no longer jumps sideways shortly after a document appears.** A long-standing complaint.
+  The class that makes room for the minimap was applied a moment late, and that class adds 168 pixels to the
+  document's own width and padding — so the text was laid out at one width, shown, and then re-wrapped. Reading
+  preferences are now committed in the same instant they arrive rather than on a later frame.
+- **Switching between open tabs is measurably cheaper, though you are unlikely to feel it yet — see the honest
+  limits below.** Two separate costs were found by measurement, and one of them is fixed here.
+  - The one that is fixed: a **0.4-pixel** width correction, sent automatically during every switch, was costing
+    a **full-document style recalculation — 126,710 elements**. Not because 0.4 pixels is expensive, but because
+    of *where* the width was written: on the document root, where a change forces every element beneath it to be
+    rebuilt whether or not it uses that width. The minimap holds a complete second copy of your document, and it
+    is deliberately not skippable, so it paid in full every time. The width now lives on the one element that
+    actually uses it. Measured across four runs: **126,710 → 2**.
+  - Fixing it also uncovered a stylesheet defect worth naming on its own. A rule written to keep the minimap's
+    copy free of the reading width had been silently losing to another rule since the feature's first commit —
+    so the copy had been following the reading width all along, while two separate comments in the code asserted
+    it did not.
+  - A second change stops the cached minimap being deep-copied on every switch. It removes 211,515 memory
+    allocations per switch, but it was measured and it changed the timing by nothing at all: copying and moving
+    attach the same number of elements, and attaching is the expensive half. It ships as a structural
+    improvement, not as a speed-up, and it is recorded that way.
+
+**Honest limits, and this one matters more than usual.** The switching fix removes about 43% of the style
+recalculation, but that recalculation is 41.8% of the switch — so **at most about a fifth of the wait, on a
+machine whose measurements vary by more than that between identical runs.** In plain terms: **it will probably
+not feel different.** It was accepted on element counts taken from the browser engine's own trace, never on a
+stopwatch, and a stopwatch is the wrong instrument to judge it with. The other half of the cost — the minimap's
+copy being detached and re-attached on every switch, roughly the same size again — is **not fixed in this
+release**. It has now been measured and cleared for design, and until it lands the change you can feel is not
+yet here.
+
+The remaining measurements are also single-machine and single-document, as before. The minimap appearance was
+verified as pixel-identical before and after, on a heavy document and a light one, by direct comparison of
+captured images rather than by inspection of the code.
+
+**Also known and not fixed:** the width fixes above close the drag data loss, but the underlying preference
+still cannot express two different quantities at once — the reasoning is recorded as a decision rather than
+left implicit. Two small maintainability defects found along the way are filed and deliberately not folded into
+this release: a constant that exists specifically to prevent a duplicate spelling of one selector now has two,
+and the relocated width declaration is protected by the fact that nothing removes it rather than by a check
+that notices if something ever does.
+
 ## Release Scope (v0.3.34-applicate)
 
 - **Closing the window during the first seconds after launch no longer kills the application.** It did not
