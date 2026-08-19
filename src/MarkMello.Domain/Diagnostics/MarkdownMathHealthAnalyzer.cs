@@ -85,6 +85,13 @@ public sealed record MarkdownMathHealthResult(
 /// toggles an inline span; if a span is still open at end of line, the formula
 /// was wrapped and the renderer drops it.</para>
 ///
+/// <para>The REPAIR adds one boundary the renderer has no need for: a markdown
+/// table row is exactly one source line, so it is never folded and never reported
+/// as a wrapped span. An odd <c>$</c> count on a price row is currency, not an
+/// unclosed formula, and folding it would destroy the table. This is a repair-policy
+/// rule only — it does not change the per-line span scan, so the mirror with the
+/// renderer is unaffected.</para>
+///
 /// <para>The repair joins the wrapped lines back into one (whitespace inside
 /// <c>$…$</c> is insignificant to LaTeX/KaTeX, so the math is unchanged). Source
 /// line endings (CRLF/LF, possibly mixed) are preserved: only the newline INSIDE
@@ -308,6 +315,17 @@ public static class MarkdownMathHealthAnalyzer
         // ending.
         var lines = new List<string>(text.Split('\n'));
 
+        // A markdown TABLE ROW is, by the format's own rules, exactly ONE source
+        // line: the next line always starts a new row and is never a continuation
+        // of the previous one. The wrap-join below — whose whole premise is "this
+        // inline span continues on the next line" — therefore must never fold a
+        // table row, whatever the '$' count on it says. This is a rule, not a
+        // heuristic: currency in a price table ("Plus $20; Pro $100/$200") puts an
+        // ODD number of '$' on a row, which the per-line span scan necessarily
+        // reads as "still open", and without this boundary the join swallows the
+        // following rows and silently destroys the table.
+        var isTableRow = MarkTableRows(lines);
+
         var output = new List<string>(lines.Count);
         var defects = new List<MarkdownMathDefect>();
         var repairable = 0;
@@ -361,6 +379,17 @@ public static class MarkdownMathHealthAnalyzer
                 continue;
             }
 
+            // Table row — one line by definition, so it can never be a hard-wrapped
+            // span. Belongs to the same family of skips as the fence and display
+            // toggles above: the line is copied verbatim and never reported, because
+            // an odd '$' count here is currency, not an unclosed formula.
+            if (isTableRow[i])
+            {
+                output.Add(line);
+                i++;
+                continue;
+            }
+
             if (!LineEndsWithOpenInlineMath(line))
             {
                 output.Add(line);
@@ -369,7 +398,8 @@ public static class MarkdownMathHealthAnalyzer
             }
 
             // Wrapped inline math: fold following lines until the span closes,
-            // never crossing a blank line, a fence marker, or a "$$" toggle.
+            // never crossing a blank line, a fence marker, a "$$" toggle, or a
+            // table row (a row is one line by definition — see MarkTableRows).
             var startLine = i + 1; // 1-based
             var startIndex = i;
             var acc = line;
@@ -380,7 +410,8 @@ public static class MarkdownMathHealthAnalyzer
                 var nextTrimmed = next.Trim();
                 if (nextTrimmed.Length == 0
                     || nextTrimmed == "$$"
-                    || IsFenceMarkerLine(nextTrimmed))
+                    || IsFenceMarkerLine(nextTrimmed)
+                    || isTableRow[i + 1])
                 {
                     break;
                 }
@@ -488,6 +519,137 @@ public static class MarkdownMathHealthAnalyzer
         }
 
         return inMath;
+    }
+
+    /// <summary>
+    /// Flags every line that belongs to a markdown table block, so the wrap-join
+    /// pass can treat a table row as a hard boundary.
+    ///
+    /// <para>A table is anchored on its DELIMITER row (<c>| --- | ---: |</c>) —
+    /// the one unforgeable signal in the format. The line above it is the header
+    /// and the lines below are body rows until the block ends at a blank line or a
+    /// fence marker. Anchoring on the delimiter (rather than on "the line contains
+    /// a pipe") is what keeps this a rule instead of a guess: it also covers tables
+    /// written without leading pipes, and it never misfires on a genuinely wrapped
+    /// formula that happens to contain <c>|</c> (such a line is not inside a table
+    /// block), so the repair the pass exists for keeps working.</para>
+    ///
+    /// <para>Fence tracking is reused from <see cref="TryToggleFence"/> so a
+    /// delimiter-shaped line inside a code block never invents a table.</para>
+    /// </summary>
+    private static bool[] MarkTableRows(List<string> lines)
+    {
+        var isTableRow = new bool[lines.Count];
+        var inFence = false;
+        var fenceMarker = string.Empty;
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var trimmed = lines[i].Trim();
+            if (TryToggleFence(trimmed, ref inFence, ref fenceMarker) || inFence)
+            {
+                continue;
+            }
+
+            if (i == 0 || !IsTableDelimiterRow(trimmed))
+            {
+                continue;
+            }
+
+            // The delimiter row only forms a table when a header row precedes it.
+            var header = lines[i - 1].Trim();
+            if (header.Length == 0 || !header.Contains('|', StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            isTableRow[i - 1] = true;
+            isTableRow[i] = true;
+            for (var j = i + 1; j < lines.Count; j++)
+            {
+                var body = lines[j].Trim();
+                if (body.Length == 0 || IsFenceMarkerLine(body))
+                {
+                    break;
+                }
+
+                isTableRow[j] = true;
+            }
+        }
+
+        return isTableRow;
+    }
+
+    /// <summary>
+    /// True for a markdown table delimiter row: pipe-separated cells whose only
+    /// content is <c>-</c> runs with optional leading/trailing <c>:</c> alignment
+    /// markers. At least one <c>|</c> is required, which is what distinguishes a
+    /// single-column delimiter from a <c>---</c> thematic break or setext heading
+    /// underline.
+    /// </summary>
+    private static bool IsTableDelimiterRow(string trimmed)
+    {
+        if (!trimmed.Contains('|', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var i = 0;
+        if (trimmed[0] == '|')
+        {
+            i++;
+        }
+
+        var sawCell = false;
+        while (i < trimmed.Length)
+        {
+            while (i < trimmed.Length && trimmed[i] is ' ' or '\t')
+            {
+                i++;
+            }
+
+            if (i < trimmed.Length && trimmed[i] == ':')
+            {
+                i++;
+            }
+
+            var dashes = 0;
+            while (i < trimmed.Length && trimmed[i] == '-')
+            {
+                i++;
+                dashes++;
+            }
+
+            if (dashes == 0)
+            {
+                return false;
+            }
+
+            if (i < trimmed.Length && trimmed[i] == ':')
+            {
+                i++;
+            }
+
+            while (i < trimmed.Length && trimmed[i] is ' ' or '\t')
+            {
+                i++;
+            }
+
+            sawCell = true;
+            if (i == trimmed.Length)
+            {
+                break; // last cell, no trailing pipe
+            }
+
+            if (trimmed[i] != '|')
+            {
+                return false;
+            }
+
+            i++;
+        }
+
+        return sawCell;
     }
 
     // --- helpers mirrored from ApplicateMarkdownDocumentRenderer (kept in sync;

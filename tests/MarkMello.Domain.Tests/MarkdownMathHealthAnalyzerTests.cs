@@ -322,4 +322,173 @@ public sealed class MarkdownMathHealthAnalyzerTests
         Assert.False(second.HasDefects);
         Assert.Equal(first.RepairedText, second.RepairedText);
     }
+
+    [Fact]
+    public void TableRowWithOddCurrencyDollarsIsNotADefect()
+    {
+        // A price row carries an ODD number of currency '$'. The per-line span scan
+        // necessarily reads that as "an inline span is still open", but a table row
+        // is exactly one line by the format's rules — this is currency, not a
+        // hard-wrapped formula, and there is nothing to repair.
+        const string text =
+            "| Plan | Price |\n"
+            + "| --- | --- |\n"
+            + "| Pro | Plus $20; more in Pro $100/$200 |\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(text, result.RepairedText); // byte-identical
+    }
+
+    [Fact]
+    public void MultiRowCurrencyTableSurvivesIntact()
+    {
+        // The operator's shape: several rows each carrying an odd '$' count. Before
+        // the table-row boundary the join folded rows 1-3 into a single line and
+        // rows 4-5 into another, silently eating four of the table's rows and
+        // reporting it as a successful repair.
+        const string text =
+            "| # | Model | Price |\n"
+            + "| ---: | --- | --- |\n"
+            + "| 1 | Alpha | Plus $20; more in Pro $100/$200 |\n"
+            + "| 2 | Beta | Max $100/$200 |\n"
+            + "| 3 | Gamma | Pro $20; more in Max $100/$200 |\n"
+            + "| 4 | Delta | Qoder Pro $20; Pro+ $60; Ultra $200 |\n"
+            + "| 5 | Eps | Moderato $19; Allegro $99 |\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+        // 7 source lines + the empty tail after the trailing newline: no row eaten.
+        Assert.Equal(8, result.RepairedText.Split('\n').Length);
+    }
+
+    [Fact]
+    public void HardWrappedInlineMathIsStillRepairedWhenATableIsPresent()
+    {
+        // The boundary must not disable the pass: a genuine hard-wrapped span next
+        // to a currency table is still detected and joined.
+        const string text =
+            "| Plan | Price |\n"
+            + "| --- | --- |\n"
+            + "| Pro | Plus $20; Max $100/$200 |\n"
+            + "\n"
+            + "Notation: $W_{ij} \\equiv\n"
+            + "\\lambda_{i} - \\lambda_{j}$ (the Whitney edge)\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(0, result.UnrepairableDefectCount);
+        var defect = Assert.Single(result.Defects);
+        Assert.Equal(MarkdownMathDefectKind.WrappedInlineMath, defect.Kind);
+        Assert.Equal(5, defect.LineNumber);
+        Assert.True(defect.Repaired);
+        Assert.Equal(
+            "| Plan | Price |\n"
+            + "| --- | --- |\n"
+            + "| Pro | Plus $20; Max $100/$200 |\n"
+            + "\n"
+            + "Notation: $W_{ij} \\equiv \\lambda_{i} - \\lambda_{j}$ (the Whitney edge)\n",
+            result.RepairedText);
+    }
+
+    [Fact]
+    public void WrapJoinNeverSwallowsATableRow()
+    {
+        // A genuinely unclosed span sitting directly above a table: the fold must
+        // stop at the table's header row rather than eat it. Reported unrepairable
+        // (the span really is unclosed) with the source left byte-identical.
+        //
+        // The counts here are chosen so the test DISCRIMINATES: the prose line has
+        // one '$' and the last row three, so without the table boundary the fold
+        // reaches an even count on that row, "closes", and collapses all four lines
+        // into one — destroying the table while reporting a successful repair.
+        const string text =
+            "Note $a +\n"
+            + "| Plan | Price |\n"
+            + "| --- | --- |\n"
+            + "| Pro | $20; Max $100/$200 |\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasRepairableDefects);
+        Assert.Equal(1, result.UnrepairableDefectCount);
+        Assert.Equal(text, result.RepairedText); // table intact
+    }
+
+    [Fact]
+    public void TableHeaderRowWithOddDollarIsNotADefect()
+    {
+        // The header line above the delimiter is part of the table too. A lone '$'
+        // in a column title is not an unclosed span, and reporting it would put the
+        // banner's "this document is broken" on a perfectly good table.
+        const string text =
+            "| Plan | Price in $ |\n"
+            + "| --- | --- |\n"
+            + "| Pro | 20 |\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void PipelessTableRowWithOddCurrencyIsNotADefect()
+    {
+        // Markdown allows rows without leading/trailing pipes. The rule is anchored
+        // on the delimiter row, so those tables are recognized too.
+        const string text =
+            "Plan | Price\n"
+            + "--- | ---\n"
+            + "Pro | Plus $20; Ultra $100/$200\n"
+            + "Free | none\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void PipelessDashRunIsNotATableDelimiterSoWrappedMathStillRepairs()
+    {
+        // "---" with no pipe is a setext underline / thematic break, never a table
+        // delimiter. Accepting it as one would start a phantom table and suppress
+        // the real repair on the lines below.
+        const string text = "a | b\n---\n$x +\ny$ tail\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal("a | b\n---\n$x + y$ tail\n", result.RepairedText);
+    }
+
+    [Fact]
+    public void DelimiterShapedLineInsideFencedCodeDoesNotStartATable()
+    {
+        // A fenced block holding table-looking text must not mark the lines that
+        // follow the fence as table rows, or a real wrap below it stops repairing.
+        const string text =
+            "```text\n"
+            + "Plan | Price\n"
+            + "--- | ---\n"
+            + "```\n"
+            + "Notation: $a +\n"
+            + "b$ tail\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(
+            "```text\nPlan | Price\n--- | ---\n```\nNotation: $a + b$ tail\n",
+            result.RepairedText);
+    }
 }
