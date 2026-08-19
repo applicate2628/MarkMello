@@ -581,8 +581,9 @@ public sealed class ApplicateHtmlMarkdownRenderer : IApplicateHtmlMarkdownRender
             return null;
         }
 
-        var mime = GetImageMimeType(url);
-        return $"data:{mime};base64,{Convert.ToBase64String(memory.ToArray())}";
+        var bytes = memory.ToArray();
+        var mime = GetImageMimeType(url, bytes);
+        return $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
     }
 
     private static void AppendImageAttributes(
@@ -682,17 +683,29 @@ public sealed class ApplicateHtmlMarkdownRenderer : IApplicateHtmlMarkdownRender
         return target[cutIndex..];
     }
 
-    private static string GetImageMimeType(string url)
+    /// <summary>
+    /// Labels the data: URI that carries <paramref name="bytes"/> to the browser.
+    ///
+    /// The label has to describe the payload, because the browser decodes by the
+    /// label and draws a broken-image glyph when the two disagree. So the bytes
+    /// decide, via the single owner of that rule. The URL is consulted only when
+    /// the bytes match no format that owner recognises -- a name is a hint, and a
+    /// hint is worth using once the evidence has run out but never before it.
+    /// </summary>
+    private static string GetImageMimeType(string url, ReadOnlySpan<byte> bytes)
+        => ImageMediaType.FromBytes(bytes) ?? GetImageMimeTypeFromUrl(url);
+
+    private static string GetImageMimeTypeFromUrl(string url)
     {
         var path = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsolutePath : url;
         var extension = Path.GetExtension(path).ToLowerInvariant();
         return extension switch
         {
-            ".jpg" or ".jpeg" => "image/jpeg",
-            ".gif" => "image/gif",
-            ".webp" => "image/webp",
-            ".svg" => "image/svg+xml",
-            _ => "image/png"
+            ".jpg" or ".jpeg" => ImageMediaType.Jpeg,
+            ".gif" => ImageMediaType.Gif,
+            ".webp" => ImageMediaType.Webp,
+            ".svg" => ImageMediaType.Svg,
+            _ => ImageMediaType.Png
         };
     }
 

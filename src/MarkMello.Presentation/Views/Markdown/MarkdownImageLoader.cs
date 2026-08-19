@@ -1,8 +1,8 @@
-using System.Text;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using MarkMello.Application.Abstractions;
+using MarkMello.Domain;
 
 namespace MarkMello.Presentation.Views.Markdown;
 
@@ -77,7 +77,7 @@ internal static class MarkdownImageLoader
         var stream = new MemoryStream(imageBytes, writable: false);
         try
         {
-            if (IsSvgStream(stream))
+            if (ImageMediaType.IsSvg(imageBytes))
             {
                 if (AotSafeSvgImage.TryLoad(imageBytes, out var svgImage))
                 {
@@ -93,41 +93,6 @@ internal static class MarkdownImageLoader
         {
             stream.Dispose();
             throw;
-        }
-    }
-
-    private static bool IsSvgStream(Stream stream)
-    {
-        if (!stream.CanRead)
-        {
-            return false;
-        }
-
-        long? restorePosition = null;
-        if (stream.CanSeek)
-        {
-            restorePosition = stream.Position;
-            stream.Position = 0;
-        }
-
-        try
-        {
-            var buffer = new byte[512];
-            var bytesRead = stream.Read(buffer, 0, buffer.Length);
-            if (bytesRead <= 0)
-            {
-                return false;
-            }
-
-            var header = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-            return header.Contains("<svg", StringComparison.OrdinalIgnoreCase);
-        }
-        finally
-        {
-            if (restorePosition is long position)
-            {
-                stream.Position = position;
-            }
         }
     }
 }

@@ -711,4 +711,89 @@ public sealed class ApplicateHtmlMarkdownRendererTests
         Assert.True(result.HasMermaidBlock);
         Assert.True(result.HasCodeBlockWithSyntax);
     }
+
+    // --- data: URI media type is taken from the payload, not from the URL ---
+    //
+    // The browser decodes a data: URI by its declared media type. When the label
+    // disagrees with the bytes it draws a broken-image glyph, so these assert the
+    // emitted label against the bytes actually embedded beside it.
+
+    [Fact]
+    public async Task ExtensionlessUrlServingSvgIsLabelledSvg()
+    {
+        // The reported defect. A Jenkins badge URL ends in "/badge/icon" -- an
+        // endpoint, not a file -- so there is no extension to read, and the SVG it
+        // returns used to be labelled image/png and rendered as a broken image.
+        var svg = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"u8.ToArray();
+
+        var html = await RenderImageAsync("https://ci.example.org/job/serial/badge/icon", svg);
+
+        Assert.Contains("data:image/svg+xml;base64,", html, StringComparison.Ordinal);
+        Assert.DoesNotContain("data:image/png;base64,", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PngUrlServingPngIsStillLabelledPng()
+    {
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+
+        var html = await RenderImageAsync("https://example.org/logo.png", png);
+
+        Assert.Contains("data:image/png;base64,", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UrlExtensionThatLiesAboutTheContentLosesToTheBytes()
+    {
+        // Both directions, because moving the guess instead of removing it would
+        // pass one direction and fail the other.
+        var svgNamedPng = await RenderImageAsync(
+            "https://example.org/badge.png",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"u8.ToArray());
+
+        Assert.Contains("data:image/svg+xml;base64,", svgNamedPng, StringComparison.Ordinal);
+
+        var pngNamedSvg = await RenderImageAsync(
+            "https://example.org/badge.svg",
+            [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+        Assert.Contains("data:image/png;base64,", pngNamedSvg, StringComparison.Ordinal);
+        Assert.DoesNotContain("data:image/svg+xml;base64,", pngNamedSvg, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UnrecognisableBytesFallBackToTheUrlExtension()
+    {
+        // The name is a hint worth using once the evidence has run out -- but only
+        // then. This pins that the fallback is still wired, so a later change that
+        // drops it is visible rather than silent.
+        var html = await RenderImageAsync("https://example.org/photo.jpeg", "?????????"u8.ToArray());
+
+        Assert.Contains("data:image/jpeg;base64,", html, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Renders a one-image document whose bytes are fixed by the caller, and
+    /// returns the body HTML with attribute entities decoded (the renderer
+    /// escapes the "+" in "image/svg+xml" on the way out).
+    /// </summary>
+    private static async Task<string> RenderImageAsync(string url, byte[] payload)
+    {
+        var renderer = new ApplicateHtmlMarkdownRenderer();
+        var source = new MarkdownSource("test.md", "test.md", $"![badge]({url})\n");
+
+        var result = await renderer.RenderBodyAsync(
+            source,
+            ReadingPreferences.Default,
+            new FixedPayloadImageSourceResolver(payload),
+            CancellationToken.None);
+
+        return System.Net.WebUtility.HtmlDecode(result.BodyHtml);
+    }
+
+    private sealed class FixedPayloadImageSourceResolver(byte[] payload) : IImageSourceResolver
+    {
+        public Task<Stream?> TryOpenAsync(string url, string? baseDirectory, CancellationToken cancellationToken)
+            => Task.FromResult<Stream?>(new MemoryStream(payload, writable: false));
+    }
 }
