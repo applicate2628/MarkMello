@@ -253,8 +253,17 @@ public sealed class LocalizationService : ObservableObject, ILocalizationService
         ["UpdateNativeFlowStartedOpenDmg"] = "DMG opened. Continue with the native macOS install flow.",
         ["UpdateNativeFlowStartedRevealAppImage"] = "The AppImage was revealed in your file manager.",
         ["UpdateOpenDownloadedFailedTitle"] = "Couldn't open the downloaded update",
-        ["DocumentHealthBanner"] = "{0} broken formula(s) detected",
-        ["DocumentHealthApply"] = "Fix & save",
+        // Report-only document-health banner. Deliberately count-free: the remedy is
+        // one find-and-replace across the document, so a number would change nothing
+        // the reader does, and a number is what forces per-language plural agreement.
+        // The literal delimiters are the useful token — they must survive translation
+        // untranslated. "broken", "fix", "repair" and "defect" appear in no
+        // user-visible string on this surface: the check finds a format mismatch, not
+        // a proven defect.
+        ["DocumentHealthBannerNotice"] =
+            @"This document uses \[ … \] for display formulas instead of $$ … $$.",
+        ["DocumentHealthBannerTooltip"] =
+            @"MarkMello renders display math written as $$ … $$. Formulas written with \[ … \] appear as plain text instead. Replacing the delimiters in the source will render them.",
         ["DocumentHealthDismiss"] = "Dismiss",
         ["ErrorFileNotFoundTitle"] = "Couldn't find that file",
         ["ErrorAccessDeniedTitle"] = "Access denied",
@@ -521,8 +530,14 @@ public sealed class LocalizationService : ObservableObject, ILocalizationService
         ["UpdateNativeFlowStartedOpenDmg"] = "DMG открыт. Продолжайте установку через нативный сценарий macOS.",
         ["UpdateNativeFlowStartedRevealAppImage"] = "AppImage показан в файловом менеджере.",
         ["UpdateOpenDownloadedFailedTitle"] = "Не удалось открыть загруженное обновление",
-        ["DocumentHealthBanner"] = "Найдено битых формул: {0}",
-        ["DocumentHealthApply"] = "Починить и сохранить",
+        // Count-free by design (see the English entries): without a numeral there is
+        // no plural-agreement problem to solve, so Russian needs one string here
+        // rather than the три формы («1 формула» / «2 формулы» / «5 формул») a
+        // "{0}"-substitution string cannot express.
+        ["DocumentHealthBannerNotice"] =
+            @"В этом документе формулы записаны как \[ … \], а не $$ … $$.",
+        ["DocumentHealthBannerTooltip"] =
+            @"MarkMello отображает формулы, записанные как $$ … $$. Формулы с \[ … \] показываются обычным текстом. Замените разделители в исходном файле — и они отобразятся.",
         ["DocumentHealthDismiss"] = "Скрыть",
         ["ErrorFileNotFoundTitle"] = "Не удалось найти файл",
         ["ErrorAccessDeniedTitle"] = "Доступ запрещён",

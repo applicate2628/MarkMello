@@ -108,6 +108,19 @@ public partial class MainWindowViewModel : ObservableObject
     /// </summary>
     public event EventHandler<MarkdownSource>? InPlaceEditDiscarded;
 
+    /// <summary>
+    /// Raised immediately BEFORE <see cref="DiscardEditorChanges"/> republishes the
+    /// persisted baseline into <see cref="Document"/> after a reading-mode in-place
+    /// edit is discarded. That republish is a same-path CONTENT update — the reader
+    /// stays on the document they were already reading — so the host's airspace
+    /// compositor must suppress its document-switch cover for exactly that one
+    /// change; raising the cover would flash a "disappear / reappear" over a
+    /// document that never left the screen, the same flicker the live-edit path
+    /// already avoids. A real tab switch or F5 does not raise this and is
+    /// unaffected. One-shot: the compositor consumes it on the next document change.
+    /// </summary>
+    public event EventHandler? SuppressNextDocumentReveal;
+
     public MainWindowViewModel(
         OpenDocumentUseCase openDocument,
         SaveDocumentUseCase saveDocument,

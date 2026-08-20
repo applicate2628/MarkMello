@@ -1846,117 +1846,145 @@ public sealed class MainWindowViewModelTests
             ArchitectureName: "x64",
             InstallAction: AppUpdateInstallAction.LaunchInstaller);
 
+    // ---- Document-health banner: the report-only visibility rule ----------------
+    //
+    // The analyzer detects three shapes; only one is worth a reader's attention.
+    // Measured over ~29,600 markdown documents: a WrappedInlineMath join is genuine
+    // mathematics 4 times in ~935, a single-line "\[ … \]" 7 times in 73 (the rest
+    // are escaped literal brackets in prose, e.g. "\[OCR unreadable: …\]"), and a
+    // multi-line "\[" block 56 times in 58. The banner reports the third and stays
+    // silent on the other two.
+    //
+    // Both clauses of "Kind == LatexDisplayMath && JoinedLineCount > 1" are load
+    // bearing, and each is separately falsifiable here:
+    //   * drop the Kind clause          -> hard-wrapped inline math reappears, because
+    //                                      its JoinedLineCount is > 1 as well;
+    //   * drop the JoinedLineCount clause -> single-line "\[ … \]" reappears.
+    // The mixed-document test below turns red on either widening, on an inversion,
+    // and on narrowing the rule to nothing.
+    //
+    // The two silence tests deliberately assert that the ANALYZER still reports the
+    // shape they suppress. Without that, they would pass just as happily if the
+    // detector had stopped detecting, and would be pinning nothing at all.
+
     [Fact]
-    public async Task ReadingModeDirtyHealthFixRepublishesRepairedTextWithoutSavingOrReloading()
+    public async Task DocumentHealthBannerReportsAMultiLineLatexDisplayBlock()
     {
         var harness = CreateHarness();
-        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health.md");
-        const string original = "Note $a =\nb$ tail\n- [ ] task\n";
-        const string expected = "Note $a = b$ tail\n- [x] task\n";
-        harness.Loader.Sources[path] = CreateSource(path, original);
+        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-multiline.md");
+        const string content = "Intro\n\n\\[\nE = mc^2\n\\]\n\nOutro\n";
+        harness.Loader.Sources[path] = CreateSource(path, content);
 
         await harness.ViewModel.OpenPathAsync(path);
-        await harness.ViewModel.ToggleTaskLineAsync(
-            2,
-            true,
-            TaskListIdentity.ComputeKey("- [ ] task"),
-            TaskToggleOrigin.Viewer);
         harness.ViewModel.AnalyzeCurrentDocumentHealth();
-        Assert.True(harness.ViewModel.IsDirty);
-        Assert.False(harness.ViewModel.IsEditMode);
+
         Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
+        Assert.Equal(1, harness.ViewModel.DocumentMathDefectCount);
+    }
 
-        await harness.ViewModel.ApplyDocumentHealthFixCommand.ExecuteAsync(null);
+    [Fact]
+    public async Task DocumentHealthBannerStaysSilentOnHardWrappedInlineMath()
+    {
+        var harness = CreateHarness();
+        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-wrapped.md");
+        const string content = "Note $a =\nb$ tail\n";
+        harness.Loader.Sources[path] = CreateSource(path, content);
 
-        Assert.Equal(expected, harness.ViewModel.EditorSession!.SourceText);
-        Assert.Equal(expected, harness.ViewModel.Document!.Content);
-        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(harness.ViewModel.RenderedDocument.Blocks));
-        var text = Assert.IsType<MarkdownTextInline>(Assert.Single(paragraph.Inlines));
-        Assert.Equal(expected, text.Text);
-        Assert.True(harness.ViewModel.IsDirty);
-        Assert.Empty(harness.DocumentSaver.Saves);
-        Assert.Equal(1, harness.Loader.LoadCount);
+        // The detector still finds it — the silence below is the banner's ruling,
+        // not the analyzer going quiet.
+        Assert.Contains(
+            MarkdownMathHealthAnalyzer.Analyze(content).Defects,
+            defect => defect.Kind == MarkdownMathDefectKind.WrappedInlineMath
+                && defect.JoinedLineCount > 1);
+
+        await harness.ViewModel.OpenPathAsync(path);
+        harness.ViewModel.AnalyzeCurrentDocumentHealth();
+
+        Assert.False(harness.ViewModel.HasDocumentMathDefects);
         Assert.False(harness.ViewModel.IsDocumentHealthBannerVisible);
+        Assert.Equal(0, harness.ViewModel.DocumentMathDefectCount);
     }
 
-    /// <summary>
-    /// The health repair must reach the source editor on the CONTENT-EDIT channel,
-    /// never the buffer-REPLACEMENT one. <see cref="EditorSessionViewModel.DocumentGeneration"/>
-    /// is not a proxy for that: it is the exact discriminator
-    /// <c>EditWorkspaceView.OnBoundSessionPropertyChanged</c> reads to choose between a
-    /// surgical <c>Document.Replace</c> (undo stack survives) and a whole-<c>TextDocument</c>
-    /// swap (undo stack discarded). Both writes raise the same <c>SourceText</c> event, so
-    /// the counter is the only thing separating them.
-    /// <para>
-    /// This pins the ViewModel half. The editor half — generation unchanged therefore the
-    /// user's earlier typing stays on the native undo stack — is pinned by
-    /// <c>EditWorkspaceExternalWriteUndoTests.ExternalContentEditKeepsEarlierTypingOnTheUndoStack</c>,
-    /// which lives in the Applicate suite because headless Avalonia is referenced only there.
-    /// The two compose into "a health repair is undoable"; neither half proves it alone.
-    /// </para>
-    /// <para>
-    /// Falsified by rewriting the repair's edit-mode branch to any buffer-replacing call
-    /// (<c>ApplyLoadedDocument</c>, <c>DiscardChanges</c>) — the shape a future refactor is
-    /// most likely to reach for, and the one that silently restores the destroyed-undo defect
-    /// fixed in <c>07934af</c> while every other health-repair test keeps passing.
-    /// </para>
-    /// </summary>
     [Fact]
-    public async Task EditModeHealthFixLandsOnTheContentEditChannelNotABufferReplacement()
+    public async Task DocumentHealthBannerStaysSilentOnSingleLineLatexBrackets()
     {
         var harness = CreateHarness();
-        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-edit.md");
-        // A hard-wrapped inline $…$ span — a repairable math defect.
-        const string original = "Note $a =\nb$ tail\n";
-        const string repaired = "Note $a = b$ tail\n";
-        harness.Loader.Sources[path] = CreateSource(path, original);
+        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-singleline.md");
+        // An escaped literal bracket in prose, not mathematics — the dominant shape
+        // of this class in a real corpus.
+        const string content = "Body text\n\n\\[OCR unreadable: fragment\\]\n\nMore text\n";
+        harness.Loader.Sources[path] = CreateSource(path, content);
+
+        Assert.Contains(
+            MarkdownMathHealthAnalyzer.Analyze(content).Defects,
+            defect => defect.Kind == MarkdownMathDefectKind.LatexDisplayMath
+                && defect.JoinedLineCount == 1);
 
         await harness.ViewModel.OpenPathAsync(path);
-        await harness.ViewModel.ToggleEditModeCommand.ExecuteAsync(null);
         harness.ViewModel.AnalyzeCurrentDocumentHealth();
-        Assert.True(harness.ViewModel.IsEditMode);
+
+        Assert.False(harness.ViewModel.HasDocumentMathDefects);
+        Assert.False(harness.ViewModel.IsDocumentHealthBannerVisible);
+        Assert.Equal(0, harness.ViewModel.DocumentMathDefectCount);
+    }
+
+    [Fact]
+    public async Task DocumentHealthBannerCountsOnlyTheMultiLineBlockInAMixedDocument()
+    {
+        var harness = CreateHarness();
+        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-mixed.md");
+        const string content =
+            "Intro $a =\nb$ tail\n\n\\[OCR unreadable: fragment\\]\n\n\\[\nE = mc^2\n\\]\n";
+        harness.Loader.Sources[path] = CreateSource(path, content);
+
+        // All three shapes are present and detected...
+        var defects = MarkdownMathHealthAnalyzer.Analyze(content).Defects;
+        Assert.Contains(
+            defects,
+            defect => defect.Kind == MarkdownMathDefectKind.WrappedInlineMath);
+        Assert.Contains(
+            defects,
+            defect => defect.Kind == MarkdownMathDefectKind.LatexDisplayMath
+                && defect.JoinedLineCount == 1);
+        Assert.Contains(
+            defects,
+            defect => defect.Kind == MarkdownMathDefectKind.LatexDisplayMath
+                && defect.JoinedLineCount > 1);
+
+        await harness.ViewModel.OpenPathAsync(path);
+        harness.ViewModel.AnalyzeCurrentDocumentHealth();
+
+        // ...and exactly one of them reaches the reader.
         Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
-        var session = harness.ViewModel.EditorSession!;
-        var generationBefore = session.DocumentGeneration;
+        Assert.Equal(1, harness.ViewModel.DocumentMathDefectCount);
+    }
 
-        await harness.ViewModel.ApplyDocumentHealthFixCommand.ExecuteAsync(null);
+    [Fact]
+    public async Task DocumentHealthBannerDismissalWritesNothingAndIsPerDocument()
+    {
+        var harness = CreateHarness();
+        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-dismiss.md");
+        harness.Loader.Sources[path] = CreateSource(path, "Intro\n\n\\[\nE = mc^2\n\\]\n");
 
-        // The repair landed in the buffer...
-        Assert.Equal(repaired, session.SourceText);
-        // ...as an EDIT of the open document, not a replacement of it.
-        Assert.Equal(generationBefore, session.DocumentGeneration);
-        // Edit mode owns the buffer, so the repair must not touch disk or reload:
-        // the user still owns the save, and a reload would fight the buffer push.
+        await harness.ViewModel.OpenPathAsync(path);
+        harness.ViewModel.AnalyzeCurrentDocumentHealth();
+        Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
+
+        harness.ViewModel.DismissDocumentHealthBannerCommand.Execute(null);
+
+        Assert.False(harness.ViewModel.IsDocumentHealthBannerVisible);
+        // Report-only: dismissing reports nothing to disk, leaves the document
+        // untouched, and never reloads it.
         Assert.Empty(harness.DocumentSaver.Saves);
         Assert.Equal(1, harness.Loader.LoadCount);
-        Assert.True(harness.ViewModel.IsDirty);
-    }
+        Assert.False(harness.ViewModel.IsDirty);
+        Assert.Equal("Intro\n\n\\[\nE = mc^2\n\\]\n", harness.ViewModel.Document!.Content);
 
-    [Fact]
-    public async Task DocumentHealthFixThatFailsToWriteKeepsBannerAndDoesNotClaimSuccess()
-    {
-        var harness = CreateHarness();
-        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health.md");
-        // A hard-wrapped inline $…$ span — a repairable math defect.
-        harness.Loader.Sources[path] = CreateSource(path, "Note $a =\nb$ tail\n");
-
-        await harness.ViewModel.OpenPathAsync(path);
+        // Dismissal belongs to the document that was scanned, not to the session:
+        // the next scan re-arms the banner.
         harness.ViewModel.AnalyzeCurrentDocumentHealth();
+
         Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
-
-        // Backup succeeds; the main document write fails (disk full / permissions).
-        harness.DocumentSaver.ThrowFor = savePath =>
-            savePath.EndsWith(".bak", StringComparison.Ordinal)
-                ? null
-                : new IOException("disk full");
-
-        await harness.ViewModel.ApplyDocumentHealthFixCommand.ExecuteAsync(null);
-
-        // A failed write must NOT be reported as success: the banner stays up so
-        // the user knows the document was not repaired, and the main file was
-        // never written (only the ".bak" backup is recorded).
-        Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
-        Assert.DoesNotContain(harness.DocumentSaver.Saves, save => save.Path == path);
     }
 
     [Fact]

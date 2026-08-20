@@ -76,6 +76,33 @@ Every one was a wrong answer the application gave confidently. Most of them dest
 merely mis-styling it, and several overwrote the reader's own file to do it. One repository-hygiene change
 ships alongside them.
 
+**The biggest change is a removal, so it goes first.** The document-health banner no longer offers to fix
+your file, because it was not good enough at it to be allowed to try.
+
+That banner used to appear when the application suspected a formula had been split across two lines, and it
+offered a one-click "fix & save" that joined those lines and rewrote the file on disk. Every fix listed below
+made that guess less wrong. So the guess was finally measured against **29,600 real markdown documents**, and
+the result settled the question: of roughly 935 places where it would have offered that repair, **4 were
+actually a split formula.** The other 931 were prices, shell commands, code, ordinary prose — and joining
+those lines destroyed them. About one correct repair in two hundred and thirty.
+
+A warning that is wrong that often is not merely useless. It is worse than useless, because a reader learns
+to dismiss it without looking, including on the one occasion it was right.
+
+So the banner now **reports and does nothing else**. There is no write, no backup file, no reload — the
+document is never touched. And it now speaks up about only one thing, the one thing this check does
+accurately: a display formula written with `\[ … \]` where this reader expects `$$ … $$`. Measured on the
+same corpus, that judgement is right **56 times out of 58**. Changing those delimiters is a small edit you
+make yourself, and now the application tells you where rather than doing it behind your back.
+
+**What you lose, stated plainly:** if you really did split a formula across two lines, nothing offers to
+rejoin it any more. That case exists — it occurred four times in twenty-nine thousand documents — and it is
+now yours to fix. A reviewed version of the repair, one that shows you the exact change before it happens, is
+the intended next step rather than a promise abandoned.
+
+The banner also became reachable: its dismiss control is now a labelled button instead of a bare `×`, it
+carries a name for screen readers, and `Escape` closes it.
+
 - **A price list is no longer merged into a single line.** Two list items carrying prices —
 
   ```markdown

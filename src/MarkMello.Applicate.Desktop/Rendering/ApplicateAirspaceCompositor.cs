@@ -936,9 +936,9 @@ internal sealed partial class ApplicateAirspaceCompositor : IDisposable
         private void OnSuppressNextDocumentReveal(object? sender, EventArgs e)
         {
             // The next document change is a same-path content update (the
-            // health fix's reload); reuse the existing skip mechanism so
-            // neither the cover-first transition nor the Document-change branch
-            // raises a cover.
+            // reading-mode discard's republish of the persisted baseline); reuse
+            // the existing skip mechanism so neither the cover-first transition
+            // nor the Document-change branch raises a cover.
             _skipNextCoverSession = true;
         }
 

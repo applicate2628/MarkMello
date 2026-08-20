@@ -453,7 +453,7 @@ public partial class MainWindowViewModel
         OnPropertyChanged(nameof(HeaderUpdateNoticeText));
         OnPropertyChanged(nameof(HeaderUpdateNoticeTooltip));
         OnPropertyChanged(nameof(DocumentHealthBannerText));
-        OnPropertyChanged(nameof(DocumentHealthApplyLabel));
+        OnPropertyChanged(nameof(DocumentHealthBannerTooltip));
         OnPropertyChanged(nameof(DocumentHealthDismissLabel));
         OnPropertyChanged(nameof(IsSystemLanguageSelected));
         OnPropertyChanged(nameof(IsEnglishLanguageSelected));

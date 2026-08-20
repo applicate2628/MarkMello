@@ -134,6 +134,7 @@ public sealed class ApplicateMainWindow : MainWindow
         RemoveInheritedEditModeKeyBindings();
         InstallEditModeHotkeyRepeatGate(viewModel);
         InstallTabHotkeys();
+        InstallDocumentHealthBannerEscape(viewModel);
         Opened += (_, _) => Title = $"{Title} [Applicate overlay]";
         Opened += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(
             InstallStatusHintAboveWebView,
@@ -312,6 +313,52 @@ public sealed class ApplicateMainWindow : MainWindow
         {
             e.Handled = true;
         }
+    }
+
+    /// <summary>
+    /// <c>Escape</c> dismisses the document-health banner. It lives at WINDOW level,
+    /// not inside the banner, because the banner is a status message that must never
+    /// take keyboard focus (WCAG 2.2 AA, 4.1.3): its popup is a non-focusable separate
+    /// top-level, so <c>Tab</c> does not reach the dismiss button and a key handler
+    /// attached inside it would never fire.
+    /// <para>
+    /// It YIELDS to every higher-priority <c>Escape</c> consumer rather than racing
+    /// them, in the order a reader would expect: a modal dirty prompt, then an open
+    /// overlay panel (settings / app menu / export / recent / about / updates), then
+    /// edit mode — where <c>Escape</c> belongs to the editor. Bubble-routed with
+    /// <c>handledEventsToo: false</c>, so a focused descendant that already consumed
+    /// the key (a selection in the native document view, a text box) keeps it.
+    /// </para>
+    /// <para>
+    /// Known limitation, stated rather than hidden: keystrokes delivered to the
+    /// WebView2 HWND never enter Avalonia's routed-event tree, so this fires only
+    /// while managed chrome holds focus. The labelled Dismiss button remains the
+    /// pointer path in every case.
+    /// </para>
+    /// </summary>
+    private void InstallDocumentHealthBannerEscape(MainWindowViewModel viewModel)
+    {
+        AddHandler(
+            KeyDownEvent,
+            (_, e) =>
+            {
+                if (e.Key != Key.Escape
+                    || !viewModel.IsDocumentHealthBannerVisible
+                    || viewModel.IsDirtyPromptOpen
+                    || viewModel.HasOpenOverlay
+                    || viewModel.IsEditMode)
+                {
+                    return;
+                }
+
+                if (viewModel.DismissDocumentHealthBannerCommand.CanExecute(null))
+                {
+                    viewModel.DismissDocumentHealthBannerCommand.Execute(null);
+                    e.Handled = true;
+                }
+            },
+            RoutingStrategies.Bubble,
+            handledEventsToo: false);
     }
 
     private static bool TryActivateTabOrdinal(int ordinal)
@@ -1207,9 +1254,29 @@ public sealed class ApplicateMainWindow : MainWindow
         };
     }
 
-    // Document-health banner content: the defect count + "fix & save" + dismiss.
-    // Hosted in a body-anchored notice Popup (see CreateBodyNoticePopup) rather
-    // than a layout row, so toggling it never shifts the document text.
+    /// <summary>
+    /// Document-health banner content: one sentence stating the format mismatch, and
+    /// dismiss. Hosted in a body-anchored notice Popup (see
+    /// <see cref="CreateBodyNoticePopup"/>) rather than a layout row, so toggling it
+    /// never shifts the document text.
+    /// <para>
+    /// REPORT ONLY — there is no action here that writes. The "fix &amp; save" button
+    /// this strip carried until <c>a1a1f29</c> overwrote the reader's file on a check
+    /// measured at roughly one correct repair in 230; see
+    /// <c>work-items/decisions/2026-08-20-document-health-repair-ownership.md</c>.
+    /// </para>
+    /// <para>
+    /// Accessibility: this is a STATUS MESSAGE, not a dialog (WCAG 2.2 AA, 4.1.3). It
+    /// appears because the reader opened a document, not because they asked for it,
+    /// so it must never take focus — <c>Focusable = false</c> on the popup is load
+    /// bearing, and dismissal is reachable from the window via <c>Escape</c>
+    /// (<see cref="InstallDocumentHealthBannerEscape"/>) rather than from inside the
+    /// popup. The container carries the sentence as its accessible name and asks to
+    /// be announced as a polite live region; the <c>⚠</c> glyph stays unnamed inside
+    /// that named container so it is not announced separately, and meaning never
+    /// rests on the glyph or the accent colour alone (WCAG 1.3.1).
+    /// </para>
+    /// </summary>
     private static Control BuildDocumentHealthBanner()
     {
         static Avalonia.Data.Binding B(string path) => new(path);
@@ -1232,30 +1299,31 @@ public sealed class ApplicateMainWindow : MainWindow
         summaryText.Bind(TextBlock.TextProperty, B(nameof(MainWindowViewModel.DocumentHealthBannerText)));
         summaryText.Bind(TextBlock.ForegroundProperty, summaryText.GetResourceObservable("MmTextBrush"));
 
-        var fixButton = new Button
+        // A labelled button, not a 14px "×": the one action the banner offers should
+        // be legible and reachable, and the label is already localized — the same
+        // ruling the export-failure notice made for the same glyph.
+        var dismissButton = new Button
         {
             Classes = { "ghost" },
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(8, 0, 6, 0),
+            Margin = new Thickness(8, 0, 0, 0),
+            FontSize = 12,
         };
-        fixButton.Bind(ContentControl.ContentProperty, B(nameof(MainWindowViewModel.DocumentHealthApplyLabel)));
-        fixButton.Bind(Button.CommandProperty, B(nameof(MainWindowViewModel.ApplyDocumentHealthFixCommand)));
-
-        var dismissButton = new Button
-        {
-            Classes = { "topbar-ghost" },
-            Content = "×",
-            FontSize = 14,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        dismissButton.Bind(Button.CommandProperty, B(nameof(MainWindowViewModel.DismissDocumentHealthBannerCommand)));
+        dismissButton.Bind(
+            ContentControl.ContentProperty,
+            B(nameof(MainWindowViewModel.DocumentHealthDismissLabel)));
+        dismissButton.Bind(
+            Button.CommandProperty,
+            B(nameof(MainWindowViewModel.DismissDocumentHealthBannerCommand)));
+        dismissButton.Bind(
+            Avalonia.Automation.AutomationProperties.NameProperty,
+            B(nameof(MainWindowViewModel.DocumentHealthDismissLabel)));
 
         var summaryRight = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        summaryRight.Children.Add(fixButton);
         summaryRight.Children.Add(dismissButton);
         DockPanel.SetDock(warnIcon, Dock.Left);
         DockPanel.SetDock(summaryRight, Dock.Right);
@@ -1274,6 +1342,26 @@ public sealed class ApplicateMainWindow : MainWindow
         };
         border.Bind(Border.BackgroundProperty, border.GetResourceObservable("MmElevatedBackgroundBrush"));
         border.Bind(Border.BorderBrushProperty, border.GetResourceObservable("MmAccentSoftBrush"));
+        // The strip trims with an ellipsis, so the consequence and the remedy live in
+        // the tooltip rather than on the always-visible line. Supplementary only: the
+        // finding itself is in the strip text, which is also the accessible name, so
+        // nothing required is reachable by pointer alone.
+        border.Bind(ToolTip.TipProperty, B(nameof(MainWindowViewModel.DocumentHealthBannerTooltip)));
+        border.Bind(
+            Avalonia.Automation.AutomationProperties.NameProperty,
+            B(nameof(MainWindowViewModel.DocumentHealthBannerText)));
+        // Ask the UIA bridge to announce the sentence when the banner appears, WITHOUT
+        // moving focus — the one mechanism WCAG 4.1.3 gives a status message.
+        // ASSUMPTION (UNVERIFIED): that Avalonia 12.1.0's Windows UIA bridge actually
+        // raises LiveRegionChanged from this. The property and the AutomationLiveSetting
+        // enum are present in the pinned assembly (probed), but whether a screen reader
+        // speaks it was not tested; resolving probe is Accessibility Insights for
+        // Windows plus a screen reader on a document with a multi-line "\[" block. If it
+        // does not, the banner degrades to being announced when the reader navigates to
+        // it, and every other clause of the accessibility contract still holds.
+        Avalonia.Automation.AutomationProperties.SetLiveSetting(
+            border,
+            Avalonia.Automation.AutomationLiveSetting.Polite);
         return border;
     }
 
@@ -3774,10 +3862,11 @@ public sealed class ApplicateMainWindow : MainWindow
                 return;
             }
 
-            // Scan the freshly-loaded document for repairable math defects
-            // (wrapped inline $…$) so the health banner can offer a fix. Runs on
-            // every document change including service-driven tab loads, so it
-            // sits before the inServiceLoad early-return.
+            // Scan the freshly-loaded document so the health banner can REPORT a
+            // multi-line "\[ … \]" display block (it offers no repair; see the
+            // view-model's diagnostics partial). Runs on every document change
+            // including service-driven tab loads, so it sits before the
+            // inServiceLoad early-return.
             viewModel.AnalyzeCurrentDocumentHealth();
 
             if (inServiceLoad)
