@@ -7,6 +7,7 @@ using Markdig.Extensions.Tables;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
 using Markdig.Extensions.TaskLists;
+using Markdig.Extensions.Mathematics;
 using MarkMello.Application.Abstractions;
 using MarkMello.Domain;
 using CodeBlock = Markdig.Syntax.CodeBlock;
@@ -327,6 +328,20 @@ public sealed class MarkdigMarkdownDocumentRenderer : IMarkdownDocumentRenderer
                 target.Add(new MarkdownCodeInline(code.Content.ToString()));
                 return;
 
+            // `UseAdvancedExtensions()` above enables Markdig's math extension, so
+            // this converter DOES receive MathInline — every `$…$` span the
+            // Applicate pre-tokenizer declined (a span straddling an inline-code
+            // run, for one) arrives here. Without this case it matched nothing
+            // (MathInline is a LeafInline, not a ContainerInline) and the span was
+            // dropped outright: the formula disappeared from the document.
+            case MathInline math:
+                var tex = math.Content.ToString();
+                if (!string.IsNullOrWhiteSpace(tex))
+                {
+                    target.Add(new MarkdownMathInline(tex));
+                }
+                return;
+
             case LinkInline link when link.IsImage:
                 var altInlines = ConvertInlines(link);
                 var altText = ExtractPlainText(altInlines);
@@ -374,7 +389,38 @@ public sealed class MarkdigMarkdownDocumentRenderer : IMarkdownDocumentRenderer
                     target.Add(child);
                 }
                 return;
+
+            default:
+                AddUnhandledInlineFallback(inline, target);
+                return;
         }
+    }
+
+    /// <summary>
+    /// Last resort for an inline type this converter has no case for. Markdig's
+    /// inline set is open — every extension may add one — so without a fallback an
+    /// unrecognized inline is silently dropped and the author's text disappears.
+    /// This degrades the gap from data loss to a rendering wart instead.
+    /// </summary>
+    /// <remarks>
+    /// Markdig itself records which inlines carry content: a content-bearing one
+    /// overrides <see cref="object.ToString"/> (LiteralInline yields its text,
+    /// AutolinkInline its URL) while a purely structural marker does not
+    /// (TaskList, whose `[ ]` the list item already renders as a checkbox, and
+    /// FootnoteLink). An un-overridden ToString returns the type's full name, so
+    /// comparing against it is how the two are told apart — that check is what
+    /// keeps a marker from being resurrected as literal text beside the widget
+    /// that already draws it.
+    /// </remarks>
+    private static void AddUnhandledInlineFallback(Inline inline, List<MarkdownInline> target)
+    {
+        var text = inline.ToString();
+        if (string.IsNullOrEmpty(text) || string.Equals(text, inline.GetType().FullName, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        target.Add(new MarkdownTextInline(text));
     }
 
     private static string ExtractCode(CodeBlock codeBlock)

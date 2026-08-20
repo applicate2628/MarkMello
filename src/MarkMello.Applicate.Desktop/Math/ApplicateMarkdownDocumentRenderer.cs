@@ -362,7 +362,7 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
             var index = int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
             if (inlineMath.TryGetValue(index, out var tex))
             {
-                result.Add(new ApplicateMathInline(tex));
+                result.Add(new MarkdownMathInline(tex));
             }
             else
             {

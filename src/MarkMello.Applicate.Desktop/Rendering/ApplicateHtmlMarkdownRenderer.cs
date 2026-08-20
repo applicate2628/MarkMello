@@ -516,7 +516,7 @@ public sealed class ApplicateHtmlMarkdownRenderer : IApplicateHtmlMarkdownRender
                 context.PlainText.AppendLine();
                 context.Html.Append("<br>");
                 break;
-            case ApplicateMathInline math:
+            case MarkdownMathInline math:
                 context.PlainText.Append(math.Tex);
                 context.Html.Append("<span class=\"math-inline\" data-tex=\"")
                     .Append(HtmlAttribute(math.Tex))
@@ -789,7 +789,7 @@ public sealed class ApplicateHtmlMarkdownRenderer : IApplicateHtmlMarkdownRender
             case MarkdownLineBreakInline:
                 AddHeadingSegment(segments, ApplicateHtmlHeadingInlineKind.Text, " ");
                 break;
-            case ApplicateMathInline math:
+            case MarkdownMathInline math:
                 AddHeadingSegment(segments, ApplicateHtmlHeadingInlineKind.Math, math.Tex);
                 break;
         }
@@ -839,7 +839,7 @@ public sealed class ApplicateHtmlMarkdownRenderer : IApplicateHtmlMarkdownRender
             case MarkdownLineBreakInline:
                 builder.Append(' ');
                 break;
-            case ApplicateMathInline math:
+            case MarkdownMathInline math:
                 builder.Append(math.Tex);
                 break;
         }

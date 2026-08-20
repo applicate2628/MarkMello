@@ -154,3 +154,13 @@ public sealed record MarkdownImageInline(string Url, string? AltText, string? Ti
 public sealed record MarkdownLinkInline(IReadOnlyList<MarkdownInline> Inlines, string Url, string? Title) : MarkdownInline;
 
 public sealed record MarkdownLineBreakInline() : MarkdownInline;
+
+/// <summary>
+/// Inline math (<c>$…$</c> / <c>\(…\)</c>), carrying its TeX body without the
+/// delimiters. It lives in Domain rather than beside one renderer because BOTH
+/// parse paths produce it: the Applicate pre-tokenizer claims the spans it
+/// recognizes, and Markdig's math extension claims whatever the pre-tokenizer
+/// declines. Two owners of one concept is what previously let an inline fall
+/// between them and vanish, so the document model owns the single type.
+/// </summary>
+public sealed record MarkdownMathInline(string Tex) : MarkdownInline;
