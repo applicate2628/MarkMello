@@ -1150,24 +1150,51 @@ public sealed class MarkdownMathHealthAnalyzerTests
         }
     }
 
+    // The document both all-selections sweeps below share: a multi-line block, a
+    // wrapped-inline span that mints nothing, a single-line block, and a second
+    // multi-line block — 3 fixable defects carrying 5 fixes between them.
+    private const string ThreeFixableDefects =
+        "\\[\na = b\n\\]\n\nprose $x +\ny$ tail\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n";
+
+    /// <summary>
+    /// Every ADMISSIBLE selection of a document, enumerated by DEFECT rather than by
+    /// fix. Selection is per defect (see ApplyDelimiterFixesRefusesHalfOfADefect), so
+    /// the per-fix powerset these sweeps used to walk is no longer a set of legal
+    /// inputs: most of its members split a two-fix block and are now refused. Walking
+    /// the defect powerset keeps the sweeps exhaustive over what a caller may actually
+    /// ask for, which is what they were always for.
+    /// </summary>
+    private static IEnumerable<MarkdownDelimiterFix[]> AdmissibleSelections(
+        MarkdownMathHealthResult result)
+    {
+        var fixable = result.Defects.Where(defect => defect.DelimiterFixes.Count > 0).ToArray();
+        for (var mask = 0; mask < 1 << fixable.Length; mask++)
+        {
+            var bits = mask;
+            yield return fixable
+                .Where((_, index) => (bits & (1 << index)) != 0)
+                .SelectMany(defect => defect.DelimiterFixes)
+                .ToArray();
+        }
+    }
+
     [Fact]
     public void ApplyDelimiterFixesNeverChangesLineCount()
     {
-        // Over EVERY subset of a five-fix document, not a sampled few. A line-count
-        // change here is the pass-2-reachability alarm.
-        const string text =
-            "\\[\na = b\n\\]\n\nprose $x +\ny$ tail\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n";
+        // Over EVERY admissible selection of a five-fix document, not a sampled few. A
+        // line-count change here is the pass-2-reachability alarm.
+        const string text = ThreeFixableDefects;
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
         var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
         Assert.Equal(5, fixes.Length);
 
-        var expected = text.Split('\n').Length;
-        for (var mask = 0; mask < 1 << fixes.Length; mask++)
-        {
-            var bits = mask;
-            var subset = fixes.Where((_, index) => (bits & (1 << index)) != 0).ToArray();
+        var selections = AdmissibleSelections(result).ToArray();
+        Assert.Equal(8, selections.Length);
 
+        var expected = text.Split('\n').Length;
+        foreach (var subset in selections)
+        {
             Assert.Equal(
                 expected,
                 MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, subset).Split('\n').Length);
@@ -1177,17 +1204,13 @@ public sealed class MarkdownMathHealthAnalyzerTests
     [Fact]
     public void ApplyDelimiterFixesTouchesOnlyNamedLinesAndOnlyDelimiters()
     {
-        const string text =
-            "\\[\na = b\n\\]\n\nprose $x +\ny$ tail\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n";
+        const string text = ThreeFixableDefects;
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
-        var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
         var source = text.Split('\n');
 
-        for (var mask = 0; mask < 1 << fixes.Length; mask++)
+        foreach (var subset in AdmissibleSelections(result))
         {
-            var bits = mask;
-            var subset = fixes.Where((_, index) => (bits & (1 << index)) != 0).ToArray();
             var named = subset.Select(fix => fix.LineIndex).ToHashSet();
             var applied = MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, subset).Split('\n');
 
@@ -1255,26 +1278,177 @@ public sealed class MarkdownMathHealthAnalyzerTests
     }
 
     [Fact]
-    public void ApplyDelimiterFixesAppliesOnlyTheChosenSubset()
+    public void ApplyDelimiterFixesAppliesOnlyTheChosenDefects()
     {
-        // Partial application is the entire purpose of this contract. A validation
-        // that closed the foreign-fix hole by refusing subsets would be a worse
-        // defect than the hole.
-        const string text = "prose\n\\[\nx\n\\]\nprose\n";
+        // Partial application is the entire purpose of this contract, and the guarantee
+        // added beside it must not cost it: a validation that closed the half-a-block
+        // hole by refusing ALL partial selection would be a worse defect than the hole.
+        // So the unit of choice moved from the fix to the DEFECT — take this block and
+        // decline the next — and that is what is asserted here on a two-block document.
+        //
+        // This test used to make the opposite claim on a ONE-block document: that
+        // applying fixes[0] alone yields "prose\n$$\nx\n\\]\nprose\n". That string is
+        // the measured corruption — an unmatched $$ the renderer reads as an opening
+        // toggle, swallowing the rest of the document. It was asserted as correct
+        // because "subset" was read as a subset of FIXES; it is a subset of DEFECTS.
+        const string text = "a\n\\[\nx\n\\]\nb\n\\[\ny\n\\]\nc\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var blocks = result.Defects.Where(defect => defect.DelimiterFixes.Count > 0).ToArray();
+        Assert.Equal(2, blocks.Length);
+        Assert.All(blocks, block => Assert.Equal(2, block.DelimiterFixes.Count));
+
+        // The first block alone: its two delimiter lines convert, the second block is
+        // left entirely as written.
+        Assert.Equal(
+            "a\n$$\nx\n$$\nb\n\\[\ny\n\\]\nc\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, blocks[0].DelimiterFixes));
+
+        // The second block alone.
+        Assert.Equal(
+            "a\n\\[\nx\n\\]\nb\n$$\ny\n$$\nc\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, blocks[1].DelimiterFixes));
+
+        // Both.
+        Assert.Equal(
+            "a\n$$\nx\n$$\nb\n$$\ny\n$$\nc\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+                result,
+                blocks.SelectMany(block => block.DelimiterFixes)));
+
+        // Neither.
+        Assert.Equal(
+            text,
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+                result,
+                Array.Empty<MarkdownDelimiterFix>()));
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesRefusesHalfOfADefect()
+    {
+        // The defect this guarantee exists for, measured on the renderer: a multi-line
+        // \[ … \] block is ONE defect carrying TWO fixes, and applying either one alone
+        // leaves an unmatched $$. The five-block document below rendered as three
+        // (opening line only) and four (closing line only) — the second heading and the
+        // tail paragraph swallowed — where applying BOTH renders all five with the
+        // formula as a math block.
+        const string text = "# Title\n\nIntro.\n\n\\[\nE = mc^2\n\\]\n\n## Section\n\nTail.\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
         var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
         Assert.Equal(2, fixes.Length);
 
-        Assert.Equal(
-            "prose\n$$\nx\n\\]\nprose\n",
-            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { fixes[0] }));
-        Assert.Equal(
-            "prose\n\\[\nx\n$$\nprose\n",
-            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { fixes[1] }));
+        foreach (var half in fixes)
+        {
+            var error = Assert.Throws<ArgumentException>(
+                () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { half }));
+
+            // Names WHICH defect was split, and states the rule.
+            Assert.Contains("defect at line 5", error.Message, StringComparison.Ordinal);
+            Assert.Contains("per defect, not per fix", error.Message, StringComparison.Ordinal);
+
+            // Names the line that was left behind — the other half, not the chosen one.
+            var abandoned = fixes.Single(other => other != half);
+            Assert.Contains(
+                "line index " + abandoned.LineIndex,
+                error.Message,
+                StringComparison.Ordinal);
+        }
+
+        // Refused before applying anything, and the whole-defect selection still works.
+        Assert.Equal(text, result.SourceText);
+        Assert.Equal("# Title\n\nIntro.\n\n$$\nE = mc^2\n$$\n\n## Section\n\nTail.\n", ApplyAll(result));
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesRefusesAHalfSelectionSpanningTwoDefects()
+    {
+        // Whole-defect counting, not "an even number of fixes": one delimiter line from
+        // each of two blocks is two fixes and still splits both defects.
+        const string text = "a\n\\[\nx\n\\]\nb\n\\[\ny\n\\]\nc\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var blocks = result.Defects.Where(defect => defect.DelimiterFixes.Count > 0).ToArray();
+        var cross = new[] { blocks[0].DelimiterFixes[0], blocks[1].DelimiterFixes[0] };
+
+        var error = Assert.Throws<ArgumentException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, cross));
+
+        Assert.Contains("per defect, not per fix", error.Message, StringComparison.Ordinal);
+        Assert.Equal(text, result.SourceText);
+    }
+
+    [Fact]
+    public void ADuplicatedWholeDefectIsStillAWholeDefect()
+    {
+        // The completeness count is over DISTINCT fixes. Idempotence is asserted
+        // separately; this holds that the new guard did not quietly break it by
+        // counting a repeated fix twice — or, worse, by reading a defect as
+        // over-selected.
+        const string text = "prose\n\\[\nx\n\\]\nprose\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
+
         Assert.Equal(
             "prose\n$$\nx\n$$\nprose\n",
-            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, fixes));
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, fixes.Concat(fixes).Concat(fixes)));
+    }
+
+    [Fact]
+    public void ADefectOfferingNoFixesNeverBlocksASelection()
+    {
+        // WrappedInlineMath and an unterminated \[ both mint zero fixes. A guard that
+        // asked "were all of this defect's fixes chosen" without excusing the empty
+        // list would refuse every selection on a document containing one.
+        const string text = "prose $x +\ny$ tail\n\n\\[\nunterminated\n\nafter\n\n\\[ E = mc^2 \\]\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var withoutFixes = result.Defects.Where(defect => defect.DelimiterFixes.Count == 0).ToArray();
+        Assert.NotEmpty(withoutFixes);
+
+        // Neither the empty selection nor the whole-document one is refused.
+        Assert.Equal(
+            text,
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+                result,
+                Array.Empty<MarkdownDelimiterFix>()));
+        Assert.Equal(
+            "prose $x +\ny$ tail\n\n\\[\nunterminated\n\nafter\n\n$$ E = mc^2 $$\n",
+            ApplyAll(result));
+    }
+
+    [Fact]
+    public void EachFixLineIndexIsMintedByExactlyOneDefect()
+    {
+        // The invariant the per-defect guard RESTS ON. A fix is a record whose only
+        // property is LineIndex, so equality is by line: if two defects of one result
+        // could mint the same index, "was this defect's fix chosen" would be
+        // unanswerable and the guard could refuse a legal selection or admit a split
+        // one. The scanner advances strictly past every line it mints (i++ after a
+        // single-line block, i = j + 1 after a multi-line one), so it cannot happen —
+        // this holds that property over documents mixing all three minting branches.
+        string[] samples =
+        {
+            "\\[\na = b\n\\]\n\nprose $x +\ny$ tail\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n",
+            "\\[ a \\]\n\\[ b \\]\n\\[ c \\]\n",
+            "\\[\nx\n\\]\n\\[\ny\n\\]\n",
+            "\\[\nunterminated\n\n\\[ E = mc^2 \\]\n",
+            "```\n\\[\nx\n\\]\n```\n\\[ y \\]\n",
+        };
+
+        foreach (var text in samples)
+        {
+            var result = MarkdownMathHealthAnalyzer.Analyze(text);
+            var owners = result.Defects
+                .SelectMany(defect => defect.DelimiterFixes.Select(fix => (fix.LineIndex, defect)))
+                .ToArray();
+
+            Assert.Equal(
+                owners.Length,
+                owners.Select(entry => entry.LineIndex).Distinct().Count());
+        }
     }
 
     [Fact]

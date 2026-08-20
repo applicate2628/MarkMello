@@ -232,6 +232,17 @@ public static class MarkdownMathHealthAnalyzer
     /// exact text that produced them. Pure, order-independent and idempotent. The empty
     /// subset returns <c>result.SourceText</c> byte-for-byte.
     ///
+    /// <para>THE SUBSET IS CHOSEN PER DEFECT, NOT PER FIX. A defect's
+    /// <see cref="MarkdownMathDefect.DelimiterFixes"/> are applied all or none: a
+    /// selection holding SOME BUT NOT ALL of one defect's fixes throws
+    /// <see cref="ArgumentException"/> naming that defect's line. A multi-line
+    /// <c>\[ … \]</c> block is one defect carrying two fixes, and applying one of them
+    /// leaves an unmatched <c>$$</c> that the renderer reads as an opening toggle,
+    /// swallowing the content after it — measured, a five-block document rendering as
+    /// three. Choosing one whole block and declining another is untouched and is the
+    /// point of the contract; only splitting a single defect is refused. See
+    /// <see cref="RequireWholeDefects"/>.</para>
+    ///
     /// <para>SUBSET IS ENFORCED, NOT ASSUMED. Every element of <paramref name="chosen"/>
     /// must be among the fixes <paramref name="result"/> itself minted — the union of
     /// <c>result.Defects[].DelimiterFixes</c>. A fix minted for a DIFFERENT document is
@@ -268,6 +279,7 @@ public static class MarkdownMathHealthAnalyzer
         }
 
         var indices = new List<int>();
+        var selected = new HashSet<MarkdownDelimiterFix>();
         foreach (var fix in chosen)
         {
             if (fix is null)
@@ -286,9 +298,93 @@ public static class MarkdownMathHealthAnalyzer
             }
 
             indices.Add(fix.LineIndex);
+            selected.Add(fix);
         }
 
+        RequireWholeDefects(result, selected, nameof(chosen));
+
         return ApplyLines(result.SourceText, indices);
+    }
+
+    /// <summary>
+    /// Refuse a selection that takes SOME BUT NOT ALL of one defect's fixes.
+    ///
+    /// <para>A multi-line <c>\[ … \]</c> block is ONE defect carrying TWO fixes — the
+    /// opening delimiter line and the closing one. They are not independent edits that
+    /// happen to arrive together: applying one converts its line to <c>$$</c> and leaves
+    /// the other as raw LaTeX, so the document is left holding an UNMATCHED <c>$$</c>.
+    /// Measured, the renderer then reads that lone <c>$$</c> as an opening display
+    /// toggle and swallows everything after it — a five-block document rendered as
+    /// three, with the following heading and tail paragraph gone. Half of this defect's
+    /// edit is not a smaller repair; it is a corruption the whole-defect selection never
+    /// produces.</para>
+    ///
+    /// <para>The rule is stated over the defect's own fix list rather than over "two",
+    /// because the count is the scanner's business and not this guard's: a defect is
+    /// atomic in its fixes whatever it mints. A defect offering NO fixes cannot be
+    /// violated, and the empty selection takes none of every defect, so it still returns
+    /// the source byte-for-byte.</para>
+    ///
+    /// <para>WHAT THIS DOES NOT FORBID, and must never forbid: choosing one whole block
+    /// and not another. Partial application ACROSS defects is the entire purpose of this
+    /// contract — a reviewer accepting one formula and declining the next — and it is
+    /// untouched. Only partial application WITHIN one defect becomes inadmissible.</para>
+    ///
+    /// <para>Attribution is unambiguous because a line index is minted by exactly one
+    /// defect: <see cref="ScanLatexDisplayMath"/> advances strictly past every line it
+    /// mints (<c>i++</c> after a single-line block, <c>i = j + 1</c> after a multi-line
+    /// one), so no line is a minting site twice and no fix VALUE — equality here is by
+    /// <c>LineIndex</c>, this being a record — belongs to two defects at once.</para>
+    ///
+    /// <para>Like the membership check above, this is a programmer error rather than an
+    /// environmental one: the caller chose the set. It throws for the same reason and in
+    /// the same place — before anything is applied.</para>
+    /// </summary>
+    private static void RequireWholeDefects(
+        MarkdownMathHealthResult result,
+        HashSet<MarkdownDelimiterFix> selected,
+        string parameterName)
+    {
+        foreach (var defect in result.Defects)
+        {
+            var fixes = defect.DelimiterFixes;
+            if (fixes.Count == 0)
+            {
+                continue;
+            }
+
+            var taken = 0;
+            foreach (var fix in fixes)
+            {
+                if (selected.Contains(fix))
+                {
+                    taken++;
+                }
+            }
+
+            if (taken == 0 || taken == fixes.Count)
+            {
+                continue;
+            }
+
+            var unchosen = new List<int>();
+            foreach (var fix in fixes)
+            {
+                if (!selected.Contains(fix))
+                {
+                    unchosen.Add(fix.LineIndex);
+                }
+            }
+
+            throw new ArgumentException(
+                $"The defect at line {defect.LineNumber} offers {fixes.Count} delimiter fixes "
+                + $"and only {taken} of them were chosen; line index "
+                + string.Join(", ", unchosen)
+                + " was left unchosen. A defect's delimiter fixes are applied ALL or NONE: "
+                + "selection is per defect, not per fix. Taking one delimiter line of a block "
+                + "and not the other leaves an unmatched $$ that swallows the content after it.",
+                parameterName);
+        }
     }
 
     /// <summary>
