@@ -308,4 +308,270 @@ public sealed class ApplicateMarkdownDocumentRendererTests
         Assert.DoesNotContain("Markdig", plain, StringComparison.Ordinal);
         Assert.DoesNotContain("[ ]", plain, StringComparison.Ordinal);
     }
+
+    // --- inline-math CONTENT rejector ---------------------------------------
+    //
+    // The delimiter regex pairs any two '$', so ordinary prices became formulas:
+    // every one of the nine rows of a real price table rendered its last column as
+    // mathematics ("Plus $20; больше лимитов в Pro $100/$200" read as the formula
+    // "20; больше лимитов в Pro"). The fix decides on the span's CONTENT and leaves
+    // the delimiter pattern byte-for-byte alone, because every delimiter-level rule
+    // was measured against a 137 602-file corpus and destroys real formulas — see
+    // the pattern comments on ApplicateMarkdownDocumentRenderer.
+    //
+    // Each test below names the mutation it is here to catch. A test that has not
+    // been seen fail is not a test.
+
+    // Catches: deleting the IsCurrencyRatherThanMath guard.
+    // Catches (first three rows only): dropping 'А-ЯЁа-яё' from the letter class.
+    // Those three reject only because a CYRILLIC letter follows the digits, so they
+    // are also the runtime proof that this UTF-8-without-BOM source decodes as
+    // UTF-8 — a mis-decoded character class would silently stop matching.
+    [Theory]
+    [InlineData("Plus $20; больше лимитов в Pro $100/$200")]
+    [InlineData("Pro $20; повышенные лимиты в Max $100/$200")]
+    [InlineData("SuperGrok $30; больше лимитов в Plus $100")]
+    [InlineData("Qoder Pro $20; Pro+ $60; Ultra $200")]
+    public void RenderDoesNotTurnAPriceCellIntoMath(string cell)
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(cell);
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        Assert.Empty(paragraph.Inlines.OfType<MarkdownMathInline>());
+        // Whole text, not a substring probe: a declined span must come back as the
+        // author's own bytes, '$' signs included, not as a stripped formula body.
+        var plain = string.Concat(paragraph.Inlines.OfType<MarkdownTextInline>().Select(text => text.Text));
+        Assert.Equal(cell, plain);
+    }
+
+    // Catches: dropping the em dash from the separator class '[→|—–]'.
+    // This cell has no letter after its digits — "$19 — 256 …" — so the dash is the
+    // ONLY clause that can reject it. Without it the cell renders as a formula
+    // again while every other price cell keeps passing, which is exactly the kind
+    // of partial fix that reads as done.
+    [Fact]
+    public void RenderDoesNotTurnADashSeparatedPriceCellIntoMath()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+        const string cell = "Moderato $19 — 256 тыс. токенов; Allegro $99 — 1 млн";
+
+        var document = renderer.Render(cell);
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        Assert.Empty(paragraph.Inlines.OfType<MarkdownMathInline>());
+        var plain = string.Concat(paragraph.Inlines.OfType<MarkdownTextInline>().Select(text => text.Text));
+        Assert.Equal(cell, plain);
+    }
+
+    // The other two members of the separator class, which the operator's document
+    // happens not to exercise. Catches: narrowing '[→|—–]' to the em dash alone.
+    [Theory]
+    [InlineData("Pro $20 – 100 тыс; Max $200")]
+    [InlineData("Pro $20 → Max $200")]
+    public void RenderDoesNotTurnAnEnDashOrArrowPriceCellIntoMath(string cell)
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(cell);
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        Assert.Empty(paragraph.Inlines.OfType<MarkdownMathInline>());
+    }
+
+    // The shape actually reported: the cell lives in a table, and a table cell also
+    // carries RawText for write-back. Catches: deleting the guard.
+    [Fact]
+    public void RenderDoesNotTurnAPriceCellInsideATableIntoMath()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("""
+            | Model | Pricing |
+            | --- | --- |
+            | Codex | Plus $20; больше лимитов в Pro $100/$200 |
+            """);
+
+        var table = Assert.Single(document.Blocks.OfType<MarkdownTableBlock>());
+        var cell = Assert.Single(table.Rows)[^1];
+        Assert.Empty(cell.Inlines.OfType<MarkdownMathInline>());
+        var plain = string.Concat(cell.Inlines.OfType<MarkdownTextInline>().Select(text => text.Text));
+        Assert.Equal("Plus $20; больше лимитов в Pro $100/$200", plain);
+    }
+
+    // The over-rejection guard: formulas the rejector must never claim. The first
+    // six are the shapes a leading-digit or closing-digit DELIMITER clause was
+    // measured to destroy (9 611 and 183 real formulas respectively), which is why
+    // this rule lives on content instead.
+    //
+    // '$5$' is the specific case a leading-digit delimiter clause killed: the
+    // content is digits and NOTHING follows them, so the reject pattern — which
+    // requires a word or a separator after the digits — cannot match.
+    //
+    // Each shape appears twice, and the trailing-space variant is the one with
+    // teeth. Markdig's math extension re-claims whatever the pre-tokenizer
+    // declines, so a bare '$1/R$' would still render as math even if this rule
+    // wrongly rejected it; Markdig refuses a span whose closing '$' is preceded by
+    // whitespace, so '$1/R $' fails the moment the rule over-rejects. Measured, not
+    // assumed: widening the separator class to '/' (the obvious way to close the
+    // '100/' gap below) leaves 'value $1/R$ here' green and turns 'value $1/R $
+    // here' and 'value $1/R$2 here' into plain text — and the second of those is
+    // the '$\times$30' idiom shape the corpus measurement exists to protect.
+    [Theory]
+    [InlineData("value $5$ here", "5")]
+    [InlineData("value $5 $ here", "5")]
+    [InlineData("value $x$ here", "x")]
+    [InlineData("value $x $ here", "x")]
+    [InlineData("value $E = mc^2$ here", "E = mc^2")]
+    [InlineData("value $E = mc^2 $ here", "E = mc^2")]
+    [InlineData("value $10^{-6}$ here", "10^{-6}")]
+    [InlineData("value $10^{-6} $ here", "10^{-6}")]
+    [InlineData("value $1/R$ here", "1/R")]
+    [InlineData("value $1/R $ here", "1/R")]
+    [InlineData(@"value $31.8893\,\Omega$ here", @"31.8893\,\Omega")]
+    [InlineData(@"value $31.8893\,\Omega $ here", @"31.8893\,\Omega")]
+    public void RenderPreservesAGenuineInlineFormula(string markdown, string expectedTex)
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(markdown);
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal(expectedTex, math.Tex);
+    }
+
+    // The formulas that WOULD match the currency shape, each held back by a
+    // different clause of the reject pattern. Without these the rejector's own
+    // safety clauses are unguarded, because none of the formulas above even
+    // reaches them.
+    //
+    //   '$2 x^2 $'    the '[\^_{}]' TeX override. Digits, a space, a letter —
+    //                 currency-shaped — but the '^' says mathematics.
+    //   '$T = 300 K $' the '^' anchor. Unanchored, the "300 K" INSIDE the formula
+    //                 matches and an ordinary physical quantity is destroyed.
+    //   '$2x $'       the '\s+' before the letter. The space between number and
+    //                 word is what separates a price from a coefficient.
+    //
+    // The trailing space inside each span is load-bearing FOR THE TEST, and was
+    // arrived at by measurement, not by taste. Markdig's own math extension
+    // re-claims every span the pre-tokenizer declines, so for a span Markdig
+    // considers well formed ("$2 x^2$") the pre-tokenizer's verdict is invisible
+    // here — all three clauses could be deleted and this test would still pass.
+    // Markdig refuses a span whose closing '$' is preceded by whitespace, so with
+    // the trailing space the pre-tokenizer is the ONLY thing that can claim the
+    // formula and its verdict becomes observable. The no-space variants are kept
+    // beside them to pin that safety net rather than leave it undocumented.
+    [Theory]
+    [InlineData("value $2 x^2$ here", "2 x^2")]
+    [InlineData("value $2 x^2 $ here", "2 x^2")]
+    [InlineData("value $T = 300 K$ here", "T = 300 K")]
+    [InlineData("value $T = 300 K $ here", "T = 300 K")]
+    [InlineData("value $2x$ here", "2x")]
+    [InlineData("value $2x $ here", "2x")]
+    public void RenderPreservesAFormulaTheCurrencyShapeAlmostClaims(string markdown, string expectedTex)
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(markdown);
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal(expectedTex, math.Tex);
+    }
+
+    // The rejector is scoped to the '$…$' branch; a '\(…\)' span is never offered
+    // to it. '$' is overloaded — currency, shell prompt, shell variable and math
+    // all spell it the same way — and that overload is the entire defect. '\(' is
+    // not overloaded: nobody writes a price as '\(20\)', so an author who typed it
+    // stated the intent and a heuristic there can only be wrong. A judgement about
+    // intent, not a corpus result — the corpus holds no '\(…\)' span the rejector
+    // would have touched.
+    //
+    // It also has no safety net. Markdig re-claims a declined '$…$' span, but its
+    // math extension does not read '\(…\)' at all, so before this scoping every
+    // such span the rejector claimed was destroyed outright with nothing to catch
+    // it — measured: 'value \(20 x\) here' rendered as plain text.
+    //
+    // Catches: applying the rejector to both branches again. Only the first case
+    // discriminates; '20 000 рублей' is kept by the reject pattern regardless
+    // (digits, space, then more DIGITS — no letter and no separator follows), and
+    // is here because it is the shape a reader will assume is at risk.
+    [Theory]
+    [InlineData(@"value \(20 x\) here", "20 x")]
+    [InlineData(@"value \(20 000 рублей\) here", "20 000 рублей")]
+    public void RenderNeverAppliesTheCurrencyRejectorToALatexInlineSpan(string markdown, string expectedTex)
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(markdown);
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal(expectedTex, math.Tex);
+    }
+
+    // The other half of that contrast: the SAME content behind '$' delimiters is
+    // still rejected. Written with the trailing space for the reason given on
+    // RenderPreservesAFormulaTheCurrencyShapeAlmostClaims — a bare '$20 x$' is
+    // re-claimed by Markdig, so only this form makes the rejector's verdict
+    // observable.
+    [Fact]
+    public void RenderStillRejectsTheSameContentWrittenWithDollarDelimiters()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("value $20 x $ here");
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        Assert.Empty(paragraph.Inlines.OfType<MarkdownMathInline>());
+        var plain = string.Concat(paragraph.Inlines.OfType<MarkdownTextInline>().Select(text => text.Text));
+        Assert.Equal("value $20 x $ here", plain);
+    }
+
+    // --- KNOWN GAPS, pinned deliberately ------------------------------------
+    //
+    // These two are NOT fixed by this rule, and both were measured, not assumed.
+    // The rejector requires the span's content to START with a digit, so a span
+    // whose content is a shell command, or digits followed by neither a word nor a
+    // separator, is invisible to it. They are pinned so that the gap is a stated
+    // fact rather than a surprise, and so that any future widening of the rule has
+    // to change these tests on purpose.
+    //
+    // Do NOT close them by widening the separator class. Adding '/' does reject
+    // '100/', and it also rejects '1/R' — measured: 'value $1/R $ here' and
+    // 'value $1/R$2 here' stop being math, the latter being the '$\times$30' idiom
+    // shape the corpus measurement exists to protect. Dropping the leading-digit
+    // requirement (which is what a shell prompt would need) re-opens the
+    // 9 611-formula hole the content rule exists to avoid.
+
+    // The last surviving math node in the operator's price document (row 2,
+    // "Реально — Max $100/$200; …"): the span content is "100/", whose digits are
+    // followed by a slash — no word, no separator.
+    [Fact]
+    public void RenderStillTreatsADigitsThenSlashSpanAsMath()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("Реально — Max $100/$200; на Pro требует дополнительных кредитов");
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal("100/", math.Tex);
+    }
+
+    // A shell transcript: the content is " mkdir build ", which has no leading
+    // digit at all, so the content rejector never applies to it.
+    [Fact]
+    public void RenderStillTreatsAShellPromptPairAsMath()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("$ mkdir build $ cd build");
+
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal("mkdir build", math.Tex);
+    }
 }

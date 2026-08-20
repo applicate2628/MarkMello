@@ -13,6 +13,50 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
         @"(?<!\\)(\$(?!\$)(.+?)(?<!\\)\$|\\\((.+?)\\\))",
         RegexOptions.Compiled | RegexOptions.Singleline);
 
+    // --- CONTENT rule, layered on top of the DELIMITER rule above ---
+    //
+    // The delimiter pattern pairs any two '$', so a price list ("Plus $20; больше
+    // лимитов в Pro $100/$200") and a shell transcript ("$ mkdir build $ cd build")
+    // become formulas. The two patterns below decide, from what is INSIDE an
+    // already-matched span, whether it is currency prose rather than math.
+    //
+    // It is a content rule and not a stricter delimiter rule on purpose. Every
+    // delimiter-level alternative was measured against a 137 602-file markdown
+    // corpus and refuted: Pandoc's rule (opening '$' not before whitespace +
+    // closing '$' not before a digit) destroys 192 real formulas in 39 scientific
+    // documents; the closing-digit clause alone destroys 183 (the idiom '$\sim$51',
+    // '$\le$3', '$\times$30'); the opening-digit clause alone destroys 9 611
+    // (98.7% of leading-digit spans are genuine math: '$10^{-6}$', '$1/R$',
+    // '$31.8893\,\Omega$'). Their victim sets are almost disjoint, so no union of
+    // delimiter clauses works either. Handing the decision to Markdig instead was
+    // measured too: it also rejects '$\sim$51', '$\le$3', '$\times$30', at ~48
+    // genuine formulas. Do not re-derive a delimiter rule from these shapes.
+    //
+    // Keeping the delimiter pattern byte-for-byte is what makes this safe: the set
+    // of spans SEEN is unchanged, only the verdict on a seen span differs.
+
+    // TeX override: a span whose content carries superscript, subscript or a group
+    // brace is mathematics whatever else it looks like. Measured: 0 of 124 currency
+    // spans in the corpus contain one of these, so the override costs nothing and
+    // it is what keeps '$5^2$'-shaped spans out of the rejector's reach.
+    private static readonly Regex InlineMathTexOnlyContentPattern = new(
+        @"[\^_{}]",
+        RegexOptions.Compiled);
+
+    // Currency prose: digits at the start of the span, then either a word or one of
+    // the list/range separators. '$5$' does NOT match (nothing follows the digits),
+    // which is the case a leading-digit DELIMITER clause killed. The em/en dash and
+    // arrow in the separator class are load-bearing, not decoration: without them
+    // the cell '$19 — 256 тыс. токенов; Allegro $' survives as a formula.
+    // The class carries literal Cyrillic and literal dash/arrow characters. These
+    // sources are UTF-8 WITHOUT a BOM, so that is only safe because the toolchain
+    // is known to decode them as UTF-8 — asserted at runtime by the passing
+    // Cyrillic-literal test in LocalizationServiceTests, and by the
+    // Cyrillic-rejection test that accompanies this rule.
+    private static readonly Regex InlineMathCurrencyContentPattern = new(
+        @"^\s*\d[\d.,;:]*(\s+[A-Za-zА-ЯЁа-яё]|\s*[→|—–])",
+        RegexOptions.Compiled);
+
     private static readonly Regex InlineMathTokenPattern = new(
         @"@@APPLICATE_MATH_(\d+)@@",
         RegexOptions.Compiled);
@@ -223,8 +267,17 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
     {
         result.Append(InlineMathPattern.Replace(text, match =>
         {
-            var tex = match.Groups[2].Success ? match.Groups[2].Value : match.Groups[3].Value;
+            // Group 2 is the '$…$' branch, group 3 the '\(…\)' branch. Which of the
+            // two matched is what decides whether the currency rejector applies at
+            // all — see IsCurrencyRatherThanMath.
+            var isDollarSpan = match.Groups[2].Success;
+            var tex = isDollarSpan ? match.Groups[2].Value : match.Groups[3].Value;
             if (string.IsNullOrWhiteSpace(tex))
+            {
+                return match.Value;
+            }
+
+            if (isDollarSpan && IsCurrencyRatherThanMath(tex))
             {
                 return match.Value;
             }
@@ -235,6 +288,39 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
             return $"@@APPLICATE_MATH_{index}@@";
         }));
     }
+
+    /// <summary>
+    /// True when the content of an already-matched <c>$…$</c> span reads as
+    /// currency prose rather than mathematics. See the pattern declarations at the
+    /// top of this type for why the decision is taken on CONTENT and never by
+    /// tightening the delimiter pattern.
+    ///
+    /// <para>ONLY the <c>$…$</c> branch reaches here; a <c>\(…\)</c> span is never
+    /// offered to the rejector. '$' is overloaded — currency, shell prompt, shell
+    /// variable and mathematics all spell it the same way — and that overload IS
+    /// this defect. '\(' is not overloaded at all: nobody writes a price as
+    /// '\(20\)'. An author who typed '\(' stated the intent unambiguously, so
+    /// there is nothing for a heuristic to disambiguate and running one there can
+    /// only ever be wrong. This is a judgement about authorial intent, NOT a corpus
+    /// measurement: the corpus holds no <c>\(…\)</c> span the rejector would have
+    /// touched, so measurement cannot settle it either way.</para>
+    ///
+    /// <para>Declining is not a new code path, and — since commit 64b5b57 — no
+    /// longer a destructive one. The evaluator already returns <c>match.Value</c>
+    /// unchanged for a blank span, which leaves the delimiters in place for Markdig
+    /// to re-read, and Markdig's own math extension re-claims every span it
+    /// considers well formed: '$2 x^2$' still renders as math after this rejector
+    /// declines it. This verdict is decisive only where Markdig ALSO declines — a
+    /// closing '$' preceded by whitespace, or followed by a digit. That safety net
+    /// is what makes narrowing the pre-tokenizer safe at all: before 64b5b57 added
+    /// the converter's <c>MathInline</c> case, an inline it had no case for was
+    /// deleted outright, so a decline meant the author's text vanished from the
+    /// document. If that fallback is ever removed, this rule becomes destructive
+    /// again and the corpus evidence behind it no longer applies.</para>
+    /// </summary>
+    internal static bool IsCurrencyRatherThanMath(string content)
+        => !InlineMathTexOnlyContentPattern.IsMatch(content)
+            && InlineMathCurrencyContentPattern.IsMatch(content);
 
     private static IReadOnlyList<MarkdownBlock> RestoreInlineMath(
         IReadOnlyList<MarkdownBlock> blocks,
