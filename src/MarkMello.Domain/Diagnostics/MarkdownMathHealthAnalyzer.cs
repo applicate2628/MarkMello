@@ -85,6 +85,17 @@ public sealed record MarkdownMathHealthResult(
 /// toggles an inline span; if a span is still open at end of line, the formula
 /// was wrapped and the renderer drops it.</para>
 ///
+/// <para>BOTH passes skip INDENTED code blocks as well as fenced ones, through
+/// the shared <see cref="MarkdownIndentedCodeTracker"/> — the same predicate the
+/// renderer's tokenizer uses, not a second copy of it. A <c>$</c> inside an
+/// indented block is a shell prompt or a price, not a formula: measured,
+/// <c>    $ echo one</c> above <c>    $ echo two</c> was reported as ONE unclosed
+/// span and "repaired" into <c>    $ echo one $ echo two</c>, merging two shell
+/// commands into one line, and <c>    \[ x \]</c> was rewritten to
+/// <c>    $$ x $$</c>. The tracker is deliberately a strict subset of
+/// CommonMark's rule, so mathematics indented inside a list item is still
+/// seen.</para>
+///
 /// <para>The REPAIR adds one boundary the renderer has no need for: a markdown
 /// table row is exactly one source line, so it is never folded and never reported
 /// as a wrapped span. An odd <c>$</c> count on a price row is currency, not an
@@ -141,6 +152,13 @@ public static class MarkdownMathHealthAnalyzer
     private static MarkdownMathHealthResult ConvertLatexDisplayMath(string text)
     {
         var lines = new List<string>(text.Split('\n'));
+
+        // The OTHER kind of code block. A fenced one is copied verbatim below; an
+        // INDENTED one has to be for the same reason — measured, '    \[ x \]'
+        // inside an indented block was rewritten to '    $$ x $$', silently
+        // editing code the reader is meant to copy and run.
+        var isIndentedCode = MarkIndentedCode(lines);
+
         var output = new List<string>(lines.Count);
         var defects = new List<MarkdownMathDefect>();
         var repairable = 0;
@@ -179,6 +197,15 @@ public static class MarkdownMathHealthAnalyzer
                 continue;
             }
             if (inDisplay)
+            {
+                output.Add(line);
+                i++;
+                continue;
+            }
+
+            // Indented code block: copy verbatim, never convert. Same family of
+            // skips as the fence and display branches above.
+            if (isIndentedCode[i])
             {
                 output.Add(line);
                 i++;
@@ -326,6 +353,13 @@ public static class MarkdownMathHealthAnalyzer
         // following rows and silently destroys the table.
         var isTableRow = MarkTableRows(lines);
 
+        // The OTHER kind of code block. A fenced one is copied verbatim below; an
+        // INDENTED one has to be for the same reason — measured, '    $ echo one'
+        // followed by '    $ echo two' was read as ONE unclosed formula and
+        // "repaired" into '    $ echo one $ echo two', merging two shell commands
+        // into a single line the reader would then copy and run.
+        var isIndentedCode = MarkIndentedCode(lines);
+
         var output = new List<string>(lines.Count);
         var defects = new List<MarkdownMathDefect>();
         var repairable = 0;
@@ -371,8 +405,7 @@ public static class MarkdownMathHealthAnalyzer
             }
 
             // Whole-line display math "$$ … $$" — not inline, skip the scan.
-            if (trimmed.Length >= 4 && trimmed.StartsWith("$$", StringComparison.Ordinal)
-                && trimmed.EndsWith("$$", StringComparison.Ordinal))
+            if (IsWholeLineDisplayMath(trimmed))
             {
                 output.Add(line);
                 i++;
@@ -390,6 +423,16 @@ public static class MarkdownMathHealthAnalyzer
                 continue;
             }
 
+            // Indented code — the fenced block's twin, skipped for the same
+            // reason: a '$' here opens a shell prompt or a price, never a span
+            // that continues on the next line.
+            if (isIndentedCode[i])
+            {
+                output.Add(line);
+                i++;
+                continue;
+            }
+
             if (!LineEndsWithOpenInlineMath(line))
             {
                 output.Add(line);
@@ -397,9 +440,57 @@ public static class MarkdownMathHealthAnalyzer
                 continue;
             }
 
-            // Wrapped inline math: fold following lines until the span closes,
-            // never crossing a blank line, a fence marker, a "$$" toggle, or a
-            // table row (a row is one line by definition — see MarkTableRows).
+            // Wrapped inline math: fold following lines until the span closes.
+            //
+            // The fold is the SECOND way this pass consumes lines, so its BREAK
+            // set must mirror the skip set above member for member: a construct
+            // the loop already knows to leave alone is a construct the fold must
+            // not swallow. A hole in that mirror is not theoretical — the
+            // whole-line "$$ … $$" member was missing, and measured,
+            // "Notation: $W =" folded the display formula below it into the
+            // paragraph and the rendered document went from three blocks to one.
+            //
+            // Two members carry their own reason beyond the mirror:
+            //
+            // Rule G — a line carrying a LIST or BLOCK-QUOTE marker is not
+            // treated as a continuation. The reasoning is that a hard-wrapped
+            // inline span continues inside the same block, so a line that starts
+            // a new one cannot be the rest of the previous line's inline content.
+            // Without this the join below (which strips only WHITESPACE from the
+            // next line, and a block marker is not whitespace) drags the marker
+            // into the middle of the joined line: "- Basic $20" + "- Pro $30"
+            // became "- Basic $20 - Pro $30", which the renderer then read as a
+            // formula "20 - Pro" fabricated out of the second line's list marker,
+            // and "> Text $E =" + "> mc^2$ more." closed the span around "= >"
+            // — a different formula than the author wrote.
+            //
+            // STATE WHAT SHIPS, NOT WHAT THE REASONING WOULD JUSTIFY. This is two
+            // marker shapes, not the general "opens a block" predicate the
+            // paragraph above argues for, and it is wrong in BOTH directions:
+            //
+            //   over-answers: MarkdownIndentedCodeTracker's predicate accepts a
+            //     marker at ANY indentation, and does not know that an ordered
+            //     marker may interrupt a paragraph only when its number is 1. So
+            //     "Text $a +" / "2. b$ tail" and "Notation: $x_1" / "    - x_2$"
+            //     are true continuations that are now refused. Measured, and
+            //     deliberate: the fold cannot tell "after a paragraph" from
+            //     "after a list item" without container tracking, and the
+            //     counter-shape "1. Basic $20" / "2. Pro $30" was DESTROYED
+            //     before this rule existed. A refused repair costs a convenience;
+            //     the alternative costs the user's file.
+            //
+            //   under-answers: an ATX heading, a thematic break and a setext
+            //     underline all open blocks and are all still joined —
+            //     "Text $a +" / "# Heading b$ here" still corrupts today.
+            //
+            // Both gaps are filed; neither is a regression (both behave exactly
+            // as they did before this rule).
+            //
+            // The indented-code arm is inert under the shipped predicate (a block
+            // can only open after a blank line, and the line being folded from is
+            // not blank). It stays anyway: a break set with a hole in it is
+            // exactly the defect above, and the fold must not depend on a distant
+            // invariant of another type to stay correct.
             var startLine = i + 1; // 1-based
             var startIndex = i;
             var acc = line;
@@ -410,8 +501,11 @@ public static class MarkdownMathHealthAnalyzer
                 var nextTrimmed = next.Trim();
                 if (nextTrimmed.Length == 0
                     || nextTrimmed == "$$"
+                    || IsWholeLineDisplayMath(nextTrimmed)
                     || IsFenceMarkerLine(nextTrimmed)
-                    || isTableRow[i + 1])
+                    || MarkdownIndentedCodeTracker.OpensBlock(next)
+                    || isTableRow[i + 1]
+                    || isIndentedCode[i + 1])
                 {
                     break;
                 }
@@ -467,6 +561,24 @@ public static class MarkdownMathHealthAnalyzer
     }
 
     /// <summary>
+    /// True for a whole-line display formula <c>$$ … $$</c> — both delimiters on
+    /// the one line with a body between them — as opposed to the bare <c>$$</c>
+    /// that toggles a multi-line display region (handled before this).
+    ///
+    /// <para>ONE OWNER for the two mechanisms in <see cref="ScanWrappedInlineMath"/>
+    /// that consume lines. The main loop SKIPS such a line because it is display
+    /// math and not an inline span; the fold must BREAK on it for exactly the
+    /// same reason. While this was written inline in the loop only, the fold had
+    /// no such member and ate the construct the loop knew to leave alone —
+    /// measured, "Notation: $W =" folded the whole-line formula below it into the
+    /// paragraph and the rendered document went from three blocks to one.</para>
+    /// </summary>
+    private static bool IsWholeLineDisplayMath(string trimmed)
+        => trimmed.Length >= 4
+            && trimmed.StartsWith("$$", StringComparison.Ordinal)
+            && trimmed.EndsWith("$$", StringComparison.Ordinal);
+
+    /// <summary>
     /// True when, scanning <paramref name="content"/> as one source line, an
     /// inline <c>$…$</c> span is still open at the end. Mirrors the renderer:
     /// skips inline code spans, treats <c>\$</c> as literal, and treats <c>$$</c>
@@ -519,6 +631,51 @@ public static class MarkdownMathHealthAnalyzer
         }
 
         return inMath;
+    }
+
+    /// <summary>
+    /// Flags every line that belongs to a CommonMark INDENTED code block, so both
+    /// passes can treat such a line the way they already treat a fenced one:
+    /// copied verbatim, never converted and never folded.
+    ///
+    /// <para>The predicate itself is <see cref="MarkdownIndentedCodeTracker"/> —
+    /// the one owner of this concept, shared with the renderer's inline-math
+    /// tokenizer rather than written a second time here. Two copies of a
+    /// code-boundary rule drift, and the drift stays invisible until it destroys
+    /// a document.</para>
+    ///
+    /// <para>Computed as a forward pre-pass (like <see cref="MarkTableRows"/>)
+    /// rather than inline, because the scan below walks lines out of step — the
+    /// wrap-join swallows the lines it folds — and a tracker that misses a line
+    /// silently mis-answers every line after it. Lines inside a fenced block are
+    /// not offered to the tracker at all, exactly as the renderer does not offer
+    /// them. That staleness errs toward NOT code — and in THIS caller, unlike in
+    /// the renderer, not-code is the destructive direction: the line is scanned
+    /// and the wrap-join may fold it. Measured, "Text." / fence / "    $ echo
+    /// one" / "    $ echo two" is still repaired to "    $ echo one $ echo two".
+    /// Filed as
+    /// work-items/bugs/2026-08-20-health-analyzer-repair-merges-indented-code-lines.md;
+    /// not fixed here.</para>
+    /// </summary>
+    private static bool[] MarkIndentedCode(List<string> lines)
+    {
+        var isIndentedCode = new bool[lines.Count];
+        var tracker = new MarkdownIndentedCodeTracker();
+        var inFence = false;
+        var fenceMarker = string.Empty;
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var trimmed = lines[i].Trim();
+            if (TryToggleFence(trimmed, ref inFence, ref fenceMarker) || inFence)
+            {
+                continue;
+            }
+
+            isIndentedCode[i] = tracker.IsInsideCodeBlock(lines[i]);
+        }
+
+        return isIndentedCode;
     }
 
     /// <summary>
@@ -652,9 +809,10 @@ public static class MarkdownMathHealthAnalyzer
         return sawCell;
     }
 
-    // --- helpers mirrored from ApplicateMarkdownDocumentRenderer (kept in sync;
-    // they cannot be shared directly because that renderer lives in the desktop
-    // layer which the domain cannot reference). ---
+    // --- helpers still mirrored from ApplicateMarkdownDocumentRenderer, kept in
+    // sync by hand. The indented-code predicate that used to be duplicated the
+    // same way now has a single owner in this layer, MarkdownIndentedCodeTracker;
+    // these three have not been promoted. ---
 
     private static int? FindCodeSpanEnd(string line, int startIndex)
     {

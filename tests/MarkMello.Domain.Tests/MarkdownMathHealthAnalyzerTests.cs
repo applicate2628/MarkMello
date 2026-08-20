@@ -491,4 +491,363 @@ public sealed class MarkdownMathHealthAnalyzerTests
             "```text\nPlan | Price\n--- | ---\n```\nNotation: $a + b$ tail\n",
             result.RepairedText);
     }
+
+    // --- INDENTED code blocks. The fenced block's twin, and blind in exactly the
+    // same way until MarkdownIndentedCodeTracker was shared with this analyzer.
+    // Measured before the fix: '    $ echo one' / '    $ echo two' produced
+    // defects=1 repairable=1 and a "repair" that emitted
+    // '    $ echo one $ echo two' — two shell commands merged into one line the
+    // reader would then copy and run. Every assertion below is on the repaired
+    // TEXT, not only on counts: a count can be right for the wrong reason. ---
+
+    [Fact]
+    public void IndentedCodeBlockWithTwoShellPromptsIsNotADefect()
+    {
+        const string text = "Run this:\n\n    $ echo one\n    $ echo two\n\nDone.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(text, result.RepairedText); // byte-identical
+    }
+
+    [Fact]
+    public void IndentedCodePriceLinesAreNotFolded()
+    {
+        // The same shape carrying currency instead of a prompt: an odd '$' count
+        // per line, which the per-line span scan necessarily reads as "still open".
+        const string text = "Costs:\n\n    $20 and\n    $30 total\n\nDone.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void LatexDisplayInsideAnIndentedCodeBlockIsNotConverted()
+    {
+        // Pass 1 was blind the same way pass 2 was: measured before the fix, the
+        // indented line came back as '    $$ x $$', silently editing code.
+        const string text = "Run this:\n\n    \\[ x \\]\n\nDone.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void BareLatexOpenInsideAnIndentedCodeBlockIsNotConverted()
+    {
+        const string text = "Run this:\n\n    \\[\n    x\n    \\]\n\nDone.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void FourSpaceIndentedWrappedMathInsideAListItemIsStillRepaired()
+    {
+        // THE trade the predicate exists to protect. CommonMark 0.31.2: "if there
+        // is any ambiguity between an interpretation of indentation as a code
+        // block and as indicating that material belongs to a list item, the list
+        // item interpretation takes precedence." The corpus is full of this shape,
+        // and swallowing it would be far worse than leaving a leak.
+        const string text =
+            "- item\n"
+            + "\n"
+            + "    Notation: $W_{ij} \\equiv\n"
+            + "    \\lambda_{i}$ **(11)**\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(
+            "- item\n\n    Notation: $W_{ij} \\equiv \\lambda_{i}$ **(11)**\n",
+            result.RepairedText);
+    }
+
+    [Fact]
+    public void IndentedContinuationOfAParagraphIsStillRepaired()
+    {
+        // CommonMark: "an indented code block cannot interrupt a paragraph, so
+        // there must be a blank line between a paragraph and a following indented
+        // code block." An author who indents the continuation of a hard-wrapped
+        // formula is writing prose, and the join must still reach it.
+        //
+        // This is also the shape that would break first if the tracker ever
+        // widened to open a block after a non-blank line: measured, under such a
+        // widening the fold loop's indented-code arm turns THIS test red, and with
+        // that arm removed the same widening merges the "code" line into the
+        // formula with the whole suite still green. The arm is inert today and
+        // load-bearing the moment the predicate moves.
+        const string text = "Notation: $W_{ij} \\equiv\n    \\lambda_{i}$ tail\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal("Notation: $W_{ij} \\equiv \\lambda_{i}$ tail\n", result.RepairedText);
+    }
+
+    [Fact]
+    public void ThreeSpaceIndentedWrappedMathIsStillRepaired()
+    {
+        // Three columns is one short of a code block, so this is mathematics.
+        const string text = "Text.\n\n   $W_{ij} \\equiv\n   \\lambda_{i}$ tail\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal("Text.\n\n   $W_{ij} \\equiv \\lambda_{i}$ tail\n", result.RepairedText);
+    }
+
+    [Fact]
+    public void TabIndentedCodeBlockIsNotADefect()
+    {
+        // CommonMark "Tabs": a tab advances to the next 4-column tab stop, so one
+        // leading tab opens a code block exactly as four spaces do.
+        const string text = "Run this:\n\n\t$ echo one\n\t$ echo two\n\nDone.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void IndentedCodeAtTheStartOfTheDocumentIsNotADefect()
+    {
+        // There is no blank line to enter on, so the start of the text has to
+        // count as one — otherwise a document that opens with a transcript is
+        // "repaired" on its first two lines.
+        const string text = "    $ echo one\n    $ echo two\n\nDone.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void IndentedCodeDetectionResumesOnceTheListHasClosed()
+    {
+        // A container marker latches detection OFF (see the list-item test above).
+        // It must latch back ON, or one bullet near the top of a README disables
+        // the boundary for every transcript below it — and the operator's own
+        // buglog README is exactly that document.
+        const string text =
+            "- item\n"
+            + "\n"
+            + "Paragraph.\n"
+            + "\n"
+            + "    $ echo one\n"
+            + "    $ echo two\n"
+            + "\n"
+            + "Done.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void CodeBlockEndsAtTheFirstUnindentedLineSoAWrapBelowItStillRepairs()
+    {
+        // The exit rule: "any non-blank line with fewer than four spaces of
+        // indentation ends the code block immediately." Without it the block runs
+        // to the end of the document and the pass is dead below the first
+        // transcript.
+        const string text = "Run this:\n\n    $ echo one\n\nNotation: $a +\nb$ tail\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal("Run this:\n\n    $ echo one\n\nNotation: $a + b$ tail\n", result.RepairedText);
+    }
+
+    [Fact]
+    public void TrackerStateIsFrozenAcrossAFencedBlockJustAsItIsInTheRenderer()
+    {
+        // Fenced lines are consumed before the tracker sees them — here and in the
+        // renderer alike — so tracker state is frozen across a fence and an open
+        // indented block stays open. What the freeze answers HERE is right:
+        // measured against Markdig, the renderer's own CommonMark parser, the two
+        // prompt lines below parse as their own CodeBlock, because a fenced block
+        // is not a paragraph and an indented code block therefore has nothing to
+        // interrupt. The parity with the renderer is the point: one predicate, fed
+        // the same way from both callers.
+        //
+        // What this does NOT pin is that the freeze is harmless. It errs toward
+        // NOT code, and that direction is safe only in the RENDERER, where not-code
+        // costs at worst a leaked placeholder token. In THIS analyzer not-code
+        // means the line IS scanned and the wrap-join may fold it — measured,
+        // "Text." / fence / "    $ echo one" / "    $ echo two" is repaired to
+        // "    $ echo one $ echo two", merging two shell commands into one line the
+        // reader would copy and run. The freeze's not-code direction is the
+        // DESTRUCTIVE one here. That path is filed as
+        // work-items/bugs/2026-08-20-health-analyzer-repair-merges-indented-code-lines.md
+        // and is not fixed by this change.
+        const string text =
+            "Text.\n"
+            + "\n"
+            + "    $ echo one\n"
+            + "```text\n"
+            + "x\n"
+            + "```\n"
+            + "    $ echo two\n"
+            + "    $ echo three\n"
+            + "\n"
+            + "Done.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, result.RepairedText);
+    }
+
+    [Fact]
+    public void AWholeLineDisplayFormulaBreaksTheFoldAndIsNotSwallowed()
+    {
+        // The fold is the SECOND line-consuming mechanism in this pass, and its
+        // break set has to mirror the loop's skip set member for member. The
+        // whole-line "$$ ... $$" member was missing, so a line with an open inline
+        // span folded the display formula below it into the paragraph: the source
+        // below became "Notation: $W = $$ E = mc^2 $$ x$ tail" and the rendered
+        // document went from three blocks (paragraph, math, paragraph) to one.
+        //
+        // Asserted on the repaired TEXT, byte for byte, because the defect COUNT
+        // never showed the damage — the destroyed version reported a tidy
+        // "1 repairable defect" and read like a successful repair.
+        const string text =
+            "Notation: $W =\n"
+            + "$$ E = mc^2 $$\n"
+            + "x$ tail\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, result.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void AListItemBelowAnOpenSpanIsNotAContinuationSoBothPricesSurvive()
+    {
+        // Rule G. The join strips WHITESPACE from the line it appends, and a list
+        // marker is not whitespace, so it used to survive into the middle of the
+        // joined line: these two items became "- Basic $20 - Pro $30", out of which
+        // the renderer built a formula reading "20 - Pro" — fabricated entirely
+        // from the second line's marker. A pricing document of list items carrying
+        // prices is the exact shape this destroys.
+        const string text = "- Basic $20\n- Pro $30\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, result.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void AQuotedContinuationIsRefusedWhileALazyOneStillRepairs()
+    {
+        // THE discrimination rule G exists to make: same quote, same formula, and
+        // the two differ only in whether line two carries the marker.
+        //
+        // Marked — line two opens a block of its own, so it is not the rest of line
+        // one's inline content. Folding it put the marker INSIDE the span, which
+        // then closed around "= >", a different formula than the author wrote.
+        // Refuse instead: no repair offered, source untouched.
+        const string marked = "> Text $E =\n> mc^2$ more.\n";
+
+        var markedResult = MarkdownMathHealthAnalyzer.Analyze(marked);
+
+        Assert.Equal(marked, markedResult.RepairedText);
+        Assert.Equal(0, markedResult.RepairableDefectCount);
+
+        // Lazy — line two carries no marker, so markdown reads it as a lazy
+        // continuation of the quoted paragraph. It IS the rest of the span, and the
+        // repair this pass exists for must still happen.
+        const string lazy = "> Text $E =\nmc^2$ more.\n";
+
+        var lazyResult = MarkdownMathHealthAnalyzer.Analyze(lazy);
+
+        Assert.Equal("> Text $E = mc^2$ more.\n", lazyResult.RepairedText);
+        Assert.Equal(1, lazyResult.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void AQuoteMarkerIsRefusedAtAnyDepthOrNesting()
+    {
+        // Rule G is derived from "a line that opens a block is never a
+        // continuation", not enumerated from the shapes it happens to catch, so
+        // extra quote depth and a list nested inside a quote need no separate arms
+        // — they are the same invariant.
+        const string deeper = ">> Text $E =\n>> mc^2$ more.\n";
+        const string nested = "> - item $E =\n>   mc^2$ done.\n";
+
+        var deeperResult = MarkdownMathHealthAnalyzer.Analyze(deeper);
+        var nestedResult = MarkdownMathHealthAnalyzer.Analyze(nested);
+
+        Assert.Equal(deeper, deeperResult.RepairedText);
+        Assert.Equal(0, deeperResult.RepairableDefectCount);
+        Assert.Equal(nested, nestedResult.RepairedText);
+        Assert.Equal(0, nestedResult.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void IndentedCodeInsideABlockQuoteIsNoLongerMergedIntoOneLine()
+    {
+        // The tracker latches OFF inside a container, so these lines are not
+        // reported as indented code and the fold used to reach them, merging two
+        // shell commands and gluing the quote marker in mid-line:
+        // ">     $ echo one >     $ echo two". Rule G stops it at the marker. The
+        // container-relative code predicate that would ALSO catch this is a
+        // separate, filed change; this pins only the marker refusal.
+        const string text = "> quoted\n\n>     $ echo one\n>     $ echo two\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, result.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void MathWrappedInsideAListItemStillRepairs()
+    {
+        // THE GUARD against an over-broad rule G. The continuation here is indented
+        // under a list item and carries no marker of its own, so it is genuinely
+        // the rest of the span. The formula corpus is full of this shape; refusing
+        // it would break the repair this pass exists for.
+        const string text = "- item\n\n    $E =\n    mc^2$ done.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal("- item\n\n    $E = mc^2$ done.\n", result.RepairedText);
+        Assert.Equal(1, result.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void AnUnmarkedContinuationFoldsEvenOnAListLineOrAcrossThreeLines()
+    {
+        // Second half of the guard: rule G keys on the CONTINUATION line opening a
+        // block, never on the line being folded FROM. A wrap that starts on a list
+        // item still repairs, and a multi-line wrap still folds all the way.
+        const string onListLine = "- item $a +\n  b$ tail\n";
+        const string threeLines = "Text $a +\nb +\nc$ tail\n";
+
+        var onListLineResult = MarkdownMathHealthAnalyzer.Analyze(onListLine);
+        var threeLinesResult = MarkdownMathHealthAnalyzer.Analyze(threeLines);
+
+        Assert.Equal("- item $a + b$ tail\n", onListLineResult.RepairedText);
+        Assert.Equal(1, onListLineResult.RepairableDefectCount);
+        Assert.Equal("Text $a + b + c$ tail\n", threeLinesResult.RepairedText);
+        Assert.Equal(1, threeLinesResult.RepairableDefectCount);
+    }
 }
