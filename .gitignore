@@ -34,6 +34,10 @@ node_modules/
 # Logs
 *.log
 .scratch/
+# Local scratch/fixture material kept outside .scratch/ -- e.g. .dev/buglog holds real-world
+# markdown documents used as rendering test cases. Was untracked-but-not-ignored, so it showed
+# in every `git status` and a `git add -A` would have committed it.
+.dev/
 .plans/
 .reports/
 .agents/
