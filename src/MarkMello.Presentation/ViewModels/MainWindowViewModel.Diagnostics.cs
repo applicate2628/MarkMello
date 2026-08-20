@@ -24,8 +24,8 @@ public partial class MainWindowViewModel
 {
     /// <summary>
     /// Number of defects from the last scan that <see cref="IsReportable"/> admits.
-    /// The analyzer's own <c>RepairableDefectCount</c> is deliberately NOT used: it
-    /// selects precisely the classes this surface must stay silent about.
+    /// The analyzer reports every shape it detects and offers no count of its own;
+    /// which of them reaches the reader is decided here, by <see cref="IsReportable"/>.
     /// </summary>
     private int _reportableDefectCount;
 
@@ -68,7 +68,8 @@ public partial class MainWindowViewModel
     /// attention. Measured over ~29,600 markdown documents, the analyzer's three
     /// output shapes have wildly different precision:
     /// <list type="bullet">
-    /// <item><c>WrappedInlineMath</c> (joins two source lines) — 4 genuine in ~935.</item>
+    /// <item><c>WrappedInlineMath</c> (a formula split across two source lines) — 4
+    /// genuine in ~935.</item>
     /// <item><c>LatexDisplayMath</c> on ONE line, <c>\[ … \]</c> — 7 genuine in 73;
     /// the rest are escaped literal brackets in prose, e.g. <c>\[OCR unreadable: …\]</c>.</item>
     /// <item><c>LatexDisplayMath</c> spanning a MULTI-LINE <c>\[</c> block — 56 genuine

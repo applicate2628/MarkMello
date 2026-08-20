@@ -1,9 +1,51 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using MarkMello.Domain.Diagnostics;
 
 namespace MarkMello.Domain.Tests;
 
 public sealed class MarkdownMathHealthAnalyzerTests
 {
+    // The analyzer offers ONE class of applicable edit — a delimiter substitution on
+    // ONE line — and produces no other text. These three helpers carry the oracles the
+    // retired members used to carry, so an assertion below means what it meant before.
+    //
+    //   ApplyAll            — the "apply everything" convenience production
+    //                         deliberately no longer offers. Asserting the SOURCE comes
+    //                         back is strictly stronger than the old
+    //                         "RepairedText == text": it says the offered edits are
+    //                         non-destructive, not merely that a string the flow will
+    //                         never use happened to match.
+    //   KnownCorrections    — exactly the retired RepairableDefectCount: it was
+    //                         incremented once per Repaired: true defect and never
+    //                         otherwise.
+    //   WithoutKnownCorrection — likewise the retired UnrepairableDefectCount.
+    //
+    // What no helper can carry is the fold's OUTPUT text, because nothing produces it
+    // any more. Those assertions became (HasKnownCorrection, JoinedLineCount) pairs:
+    // the span closed, and it spanned exactly these lines. The whitespace normalization
+    // inside a fold is no longer observable, and that is an accepted coverage loss.
+
+    private static string ApplyAll(MarkdownMathHealthResult result)
+        => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+            result,
+            result.Defects.SelectMany(defect => defect.DelimiterFixes));
+
+    private static int Fixable(MarkdownMathHealthResult result)
+        => result.Defects.Count(defect => defect.DelimiterFixes.Count > 0);
+
+    private static int KnownCorrections(MarkdownMathHealthResult result)
+        => result.Defects.Count(defect => defect.HasKnownCorrection);
+
+    private static int WithoutKnownCorrection(MarkdownMathHealthResult result)
+        => result.Defects.Count(defect => !defect.HasKnownCorrection);
+
+    /// <summary>
+    /// A string instance no literal is interned to, so <c>Assert.Same</c> below tests
+    /// reference identity rather than the interning table.
+    /// </summary>
+    private static string Fresh(string text) => new(text.ToCharArray());
+
     [Fact]
     public void CleanDocumentHasNoDefects()
     {
@@ -12,53 +54,57 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(0, result.RepairableDefectCount);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void WrappedInlineMathIsDetectedAndJoined()
+    public void WrappedInlineMathIsDetectedAndClassifiedButOffersNoEdit()
     {
-        // A single $…$ span hard-wrapped across two source lines.
+        // A single $…$ span hard-wrapped across two source lines. The analyzer knows
+        // what the corrected text would be; it offers no way to write it, because
+        // writing it means combining two source lines.
         const string text = "Notation: $W_{ij} \\equiv\n\\lambda_{i} - \\lambda_{j}$ (the Whitney edge)\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.True(result.HasRepairableDefects);
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
         var defect = Assert.Single(result.Defects);
         Assert.Equal(MarkdownMathDefectKind.WrappedInlineMath, defect.Kind);
         Assert.Equal(1, defect.LineNumber);
-        Assert.True(defect.Repaired);
-        Assert.Equal(
-            "Notation: $W_{ij} \\equiv \\lambda_{i} - \\lambda_{j}$ (the Whitney edge)\n",
-            result.RepairedText);
+        Assert.True(defect.HasKnownCorrection);
+        Assert.Equal(2, defect.JoinedLineCount);
+        Assert.Empty(defect.DelimiterFixes);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void RepairedTextIsCleanIdempotent()
+    public void TwoWrappedSpansAreEachClassifiedAndNeitherOffersAnEdit()
     {
         const string text = "$W_{ij} \\equiv\n\\lambda_{i}$ tail\nplain line\n$a =\nb$ end\n";
 
-        var first = MarkdownMathHealthAnalyzer.Analyze(text);
-        Assert.True(first.HasRepairableDefects);
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        var second = MarkdownMathHealthAnalyzer.Analyze(first.RepairedText);
-        Assert.False(second.HasDefects);
-        Assert.Equal(first.RepairedText, second.RepairedText);
+        Assert.Equal(2, KnownCorrections(result));
+        Assert.Equal(0, Fixable(result));
+        Assert.All(
+            result.Defects,
+            defect => Assert.Equal(MarkdownMathDefectKind.WrappedInlineMath, defect.Kind));
+        Assert.All(result.Defects, defect => Assert.Empty(defect.DelimiterFixes));
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void CrlfLineEndingsArePreservedOnUnchangedAndJoinedLines()
+    public void CrlfLineEndingsSurviveAWrappedSpanClassification()
     {
         const string text = "plain\r\n$a +\r\nb$ tail\r\nmore\r\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        // unchanged lines keep CRLF; the join collapses the wrap-newline to a space
-        Assert.Equal("plain\r\n$a + b$ tail\r\nmore\r\n", result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(2, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result)); // byte-identical, CRLF intact
     }
 
     [Fact]
@@ -69,7 +115,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -80,7 +126,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -91,7 +137,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -102,7 +148,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -113,83 +159,86 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void JoinDoesNotCrossBlankLineLeavesResidueUnrepairable()
+    public void JoinDoesNotCrossBlankLineLeavingResidueWithoutAKnownCorrection()
     {
         // Open span, then a blank line before any close → genuine missing $.
         const string text = "$a +\n\nb plain\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.False(result.HasRepairableDefects);
-        Assert.Equal(1, result.UnrepairableDefectCount);
-        // text is unchanged (no safe join possible)
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.Equal(1, WithoutKnownCorrection(result));
+        // The fold stopped at the blank line: it consumed nothing.
+        Assert.Equal(1, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void JoinedButStillOpenSpanIsUnrepairableAndLeavesSourceUnchanged()
+    public void JoinedButStillOpenSpanHasNoKnownCorrectionAndOffersNoEdit()
     {
-        // A missing closing $ whose span crosses NON-blank lines: the fold joins
-        // them but the span is STILL open afterward. It must be reported as
-        // unrepairable ONCE (never ALSO counted repairable), and the source left
-        // byte-unchanged — otherwise the banner offers a "fix" that rewrites the
-        // file (collapsing the lines) WITHOUT closing the math, and after the
-        // write repairable flips to 0 so the banner hides the still-broken doc.
+        // A missing closing $ whose span crosses NON-blank lines: the fold walks them
+        // but the span is STILL open afterward. It must be reported exactly ONCE and
+        // never as a correction the analyzer knows — while this pass still produced
+        // text, counting it repairable let the banner offer a "fix" that collapsed the
+        // lines WITHOUT closing the math, then hid the still-broken document behind a
+        // re-scan.
         const string text = "$a +\nb plain\nc plain\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.False(result.HasRepairableDefects);
-        Assert.Equal(0, result.RepairableDefectCount);
-        Assert.Equal(1, result.UnrepairableDefectCount);
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.Equal(1, WithoutKnownCorrection(result));
         var defect = Assert.Single(result.Defects);
         Assert.Equal(MarkdownMathDefectKind.WrappedInlineMath, defect.Kind);
-        Assert.False(defect.Repaired);
-        Assert.Equal(text, result.RepairedText); // unchanged — no unsafe rewrite
+        Assert.False(defect.HasKnownCorrection);
+        Assert.Empty(defect.DelimiterFixes);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void MultiLineWrapJoinsAllSegments()
+    public void MultiLineWrapIsOneDefectSpanningAllSegments()
     {
         const string text = "$a +\nb +\nc$ done\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
         Assert.Equal(3, result.Defects[0].JoinedLineCount);
-        Assert.Equal("$a + b + c$ done\n", result.RepairedText);
+        Assert.Empty(result.Defects[0].DelimiterFixes);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void TwoSeparateWrapsBothRepaired()
+    public void TwoSeparateWrapsAreBothClassified()
     {
         const string text = "$a =\nb$ first\nplain middle\n$c =\nd$ second\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(2, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal("$a = b$ first\nplain middle\n$c = d$ second\n", result.RepairedText);
+        Assert.Equal(2, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal("1,4", string.Join(",", result.Defects.Select(defect => defect.LineNumber)));
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void BridgingLineClosesOneSpanAndOpensNextFoldsToOneLine()
+    public void BridgingLineClosesOneSpanAndOpensTheNextInOneFoldSession()
     {
-        // The middle source line closes the first span AND opens the second, so
-        // both interior newlines are inside a span and must both be removed —
-        // the minimal fix folds all three lines into one (one fold session).
+        // The middle source line closes the first span AND opens the second, so both
+        // interior newlines are inside a span — one fold session spanning three lines.
         const string text = "$a =\nb$ mid text $c =\nd$ end\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal("$a = b$ mid text $c = d$ end\n", result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal(3, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -197,6 +246,8 @@ public sealed class MarkdownMathHealthAnalyzerTests
     {
         Assert.False(MarkdownMathHealthAnalyzer.Analyze("").HasDefects);
         Assert.False(MarkdownMathHealthAnalyzer.Analyze(null!).HasDefects);
+        Assert.Equal(string.Empty, MarkdownMathHealthAnalyzer.Analyze("").SourceText);
+        Assert.Equal(string.Empty, MarkdownMathHealthAnalyzer.Analyze(null!).SourceText);
     }
 
     [Fact]
@@ -206,17 +257,20 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.True(result.HasRepairableDefects);
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(1, Fixable(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
         var defect = Assert.Single(result.Defects);
         Assert.Equal(MarkdownMathDefectKind.LatexDisplayMath, defect.Kind);
         Assert.Equal(3, defect.LineNumber); // 1-based line of the "\[" open
         Assert.Equal(3, defect.JoinedLineCount); // \[ + body + \]
-        Assert.True(defect.Repaired);
+        Assert.True(defect.HasKnownCorrection);
+        // One fix per DELIMITER line. The body line between them is named by neither,
+        // so no set of fixes can reach it.
+        Assert.Equal("3,5", string.Join(",", defect.DelimiterFixes.Select(fix => fix.LineNumber)));
+        Assert.Equal("2,4", string.Join(",", defect.DelimiterFixes.Select(fix => fix.LineIndex)));
         Assert.Equal(
             "Maxwell:\n\n$$\n\\nabla \\times \\mathbf E = -j\\omega \\mathbf B,\n$$\n\ntail\n",
-            result.RepairedText);
+            ApplyAll(result));
     }
 
     [Fact]
@@ -226,11 +280,12 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(1, Fixable(result));
         var defect = Assert.Single(result.Defects);
         Assert.Equal(MarkdownMathDefectKind.LatexDisplayMath, defect.Kind);
         Assert.Equal(1, defect.JoinedLineCount);
-        Assert.Equal("before\n$$ E = mc^2 $$\nafter\n", result.RepairedText);
+        Assert.Equal(2, Assert.Single(defect.DelimiterFixes).LineNumber);
+        Assert.Equal("before\n$$ E = mc^2 $$\nafter\n", ApplyAll(result));
     }
 
     [Fact]
@@ -242,7 +297,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -252,8 +307,8 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal("a\r\n$$\r\nx = y\r\n$$\r\nb\r\n", result.RepairedText);
+        Assert.Equal(1, Fixable(result));
+        Assert.Equal("a\r\n$$\r\nx = y\r\n$$\r\nb\r\n", ApplyAll(result));
     }
 
     [Fact]
@@ -264,7 +319,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -274,53 +329,60 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(2, result.RepairableDefectCount);
-        Assert.Equal("$$\na = b\n$$\n\n$$\nc = d\n$$\n", result.RepairedText);
+        Assert.Equal(2, Fixable(result));
+        Assert.Equal("$$\na = b\n$$\n\n$$\nc = d\n$$\n", ApplyAll(result));
     }
 
     [Fact]
-    public void UnterminatedLatexDisplayOpenIsReportedUnrepairable()
+    public void UnterminatedLatexDisplayOpenIsReportedWithoutAKnownCorrection()
     {
         // "\[" with no matching "\]" before the blank-line boundary.
         const string text = "\\[\na = b\n\nplain paragraph\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.False(result.HasRepairableDefects);
-        Assert.Equal(1, result.UnrepairableDefectCount);
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.Equal(1, WithoutKnownCorrection(result));
         var defect = Assert.Single(result.Defects);
         Assert.Equal(MarkdownMathDefectKind.LatexDisplayMath, defect.Kind);
-        Assert.False(defect.Repaired);
-        Assert.Equal(text, result.RepairedText); // unchanged — no guess
+        Assert.False(defect.HasKnownCorrection);
+        // Not knowing where the block ends means not knowing which lines to name, so
+        // no fix is minted and the surface offers nothing here.
+        Assert.Empty(defect.DelimiterFixes);
+        Assert.Equal(text, ApplyAll(result)); // unchanged — no guess
     }
 
     [Fact]
     public void LatexDisplayAndWrappedInlineAreBothDetectedAndOrdered()
     {
-        // A \[ … \] display block followed by a hard-wrapped $…$ inline span.
+        // A \[ … \] display block followed by a hard-wrapped $…$ inline span. THE
+        // headline of this contract: applying everything offered converts the
+        // delimiters and leaves the wrapped span exactly where the author put it.
         const string text = "\\[\na = b\n\\]\nNote $x +\ny$ tail\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(2, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(2, KnownCorrections(result));
+        Assert.Equal(1, Fixable(result));
         Assert.Equal(MarkdownMathDefectKind.LatexDisplayMath, result.Defects[0].Kind);
         Assert.Equal(MarkdownMathDefectKind.WrappedInlineMath, result.Defects[1].Kind);
         Assert.True(result.Defects[0].LineNumber < result.Defects[1].LineNumber);
-        Assert.Equal("$$\na = b\n$$\nNote $x + y$ tail\n", result.RepairedText);
+        Assert.Equal("$$\na = b\n$$\nNote $x +\ny$ tail\n", ApplyAll(result));
     }
 
     [Fact]
-    public void LatexDisplayRepairIsIdempotent()
+    public void ApplyingEveryDelimiterFixLeavesNothingLeftToFix()
     {
         const string text = "\\[\n\\nabla \\cdot \\mathbf D = \\rho\n\\]\n";
 
         var first = MarkdownMathHealthAnalyzer.Analyze(text);
-        Assert.True(first.HasRepairableDefects);
+        Assert.Equal(1, Fixable(first));
 
-        var second = MarkdownMathHealthAnalyzer.Analyze(first.RepairedText);
+        var applied = ApplyAll(first);
+        var second = MarkdownMathHealthAnalyzer.Analyze(applied);
+
         Assert.False(second.HasDefects);
-        Assert.Equal(first.RepairedText, second.RepairedText);
+        Assert.Equal(applied, ApplyAll(second));
     }
 
     [Fact]
@@ -329,7 +391,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // A price row carries an ODD number of currency '$'. The per-line span scan
         // necessarily reads that as "an inline span is still open", but a table row
         // is exactly one line by the format's rules — this is currency, not a
-        // hard-wrapped formula, and there is nothing to repair.
+        // hard-wrapped formula.
         const string text =
             "| Plan | Price |\n"
             + "| --- | --- |\n"
@@ -338,16 +400,16 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(0, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal(text, result.RepairedText); // byte-identical
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal(text, ApplyAll(result)); // byte-identical
     }
 
     [Fact]
     public void MultiRowCurrencyTableSurvivesIntact()
     {
         // The operator's shape: several rows each carrying an odd '$' count. Before
-        // the table-row boundary the join folded rows 1-3 into a single line and
+        // the table-row boundary the fold swallowed rows 1-3 into a single line and
         // rows 4-5 into another, silently eating four of the table's rows and
         // reporting it as a successful repair.
         const string text =
@@ -362,16 +424,16 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
         // 7 source lines + the empty tail after the trailing newline: no row eaten.
-        Assert.Equal(8, result.RepairedText.Split('\n').Length);
+        Assert.Equal(8, ApplyAll(result).Split('\n').Length);
     }
 
     [Fact]
-    public void HardWrappedInlineMathIsStillRepairedWhenATableIsPresent()
+    public void HardWrappedInlineMathIsStillDetectedWhenATableIsPresent()
     {
         // The boundary must not disable the pass: a genuine hard-wrapped span next
-        // to a currency table is still detected and joined.
+        // to a currency table is still detected and classified.
         const string text =
             "| Plan | Price |\n"
             + "| --- | --- |\n"
@@ -382,32 +444,23 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
         var defect = Assert.Single(result.Defects);
         Assert.Equal(MarkdownMathDefectKind.WrappedInlineMath, defect.Kind);
         Assert.Equal(5, defect.LineNumber);
-        Assert.True(defect.Repaired);
-        Assert.Equal(
-            "| Plan | Price |\n"
-            + "| --- | --- |\n"
-            + "| Pro | Plus $20; Max $100/$200 |\n"
-            + "\n"
-            + "Notation: $W_{ij} \\equiv \\lambda_{i} - \\lambda_{j}$ (the Whitney edge)\n",
-            result.RepairedText);
+        Assert.True(defect.HasKnownCorrection);
+        Assert.Equal(2, defect.JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
     public void WrapJoinNeverSwallowsATableRow()
     {
-        // A genuinely unclosed span sitting directly above a table: the fold must
-        // stop at the table's header row rather than eat it. Reported unrepairable
-        // (the span really is unclosed) with the source left byte-identical.
-        //
-        // The counts here are chosen so the test DISCRIMINATES: the prose line has
-        // one '$' and the last row three, so without the table boundary the fold
-        // reaches an even count on that row, "closes", and collapses all four lines
-        // into one — destroying the table while reporting a successful repair.
+        // A genuinely unclosed span sitting directly above a table: the fold must stop
+        // at the table's header row rather than walk it. JoinedLineCount == 1 is what
+        // pins that — without the boundary the fold reaches an even '$' count on the
+        // last row, "closes", and reports a four-line correction over the table.
         const string text =
             "Note $a +\n"
             + "| Plan | Price |\n"
@@ -416,9 +469,10 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.False(result.HasRepairableDefects);
-        Assert.Equal(1, result.UnrepairableDefectCount);
-        Assert.Equal(text, result.RepairedText); // table intact
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.Equal(1, WithoutKnownCorrection(result));
+        Assert.Equal(1, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -435,8 +489,8 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -453,29 +507,30 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void PipelessDashRunIsNotATableDelimiterSoWrappedMathStillRepairs()
+    public void PipelessDashRunIsNotATableDelimiterSoWrappedMathStillFolds()
     {
         // "---" with no pipe is a setext underline / thematic break, never a table
         // delimiter. Accepting it as one would start a phantom table and suppress
-        // the real repair on the lines below.
+        // the real detection on the lines below.
         const string text = "a | b\n---\n$x +\ny$ tail\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal("a | b\n---\n$x + y$ tail\n", result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal(2, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
     public void DelimiterShapedLineInsideFencedCodeDoesNotStartATable()
     {
         // A fenced block holding table-looking text must not mark the lines that
-        // follow the fence as table rows, or a real wrap below it stops repairing.
+        // follow the fence as table rows, or a real wrap below it stops being seen.
         const string text =
             "```text\n"
             + "Plan | Price\n"
@@ -486,10 +541,10 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(
-            "```text\nPlan | Price\n--- | ---\n```\nNotation: $a + b$ tail\n",
-            result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(5, Assert.Single(result.Defects).LineNumber);
+        Assert.Equal(2, result.Defects[0].JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     // --- INDENTED code blocks. The fenced block's twin, and blind in exactly the
@@ -497,8 +552,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
     // Measured before the fix: '    $ echo one' / '    $ echo two' produced
     // defects=1 repairable=1 and a "repair" that emitted
     // '    $ echo one $ echo two' — two shell commands merged into one line the
-    // reader would then copy and run. Every assertion below is on the repaired
-    // TEXT, not only on counts: a count can be right for the wrong reason. ---
+    // reader would then copy and run. ---
 
     [Fact]
     public void IndentedCodeBlockWithTwoShellPromptsIsNotADefect()
@@ -508,9 +562,9 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(0, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal(text, result.RepairedText); // byte-identical
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal(text, ApplyAll(result)); // byte-identical
     }
 
     [Fact]
@@ -523,7 +577,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -536,7 +590,8 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, Fixable(result));
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -547,17 +602,17 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, Fixable(result));
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void FourSpaceIndentedWrappedMathInsideAListItemIsStillRepaired()
+    public void FourSpaceIndentedWrappedMathInsideAListItemIsStillDetected()
     {
         // THE trade the predicate exists to protect. CommonMark 0.31.2: "if there
         // is any ambiguity between an interpretation of indentation as a code
         // block and as indicating that material belongs to a list item, the list
-        // item interpretation takes precedence." The corpus is full of this shape,
-        // and swallowing it would be far worse than leaving a leak.
+        // item interpretation takes precedence."
         const string text =
             "- item\n"
             + "\n"
@@ -566,46 +621,47 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal(
-            "- item\n\n    Notation: $W_{ij} \\equiv \\lambda_{i}$ **(11)**\n",
-            result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal(2, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void IndentedContinuationOfAParagraphIsStillRepaired()
+    public void IndentedContinuationOfAParagraphIsStillDetected()
     {
         // CommonMark: "an indented code block cannot interrupt a paragraph, so
         // there must be a blank line between a paragraph and a following indented
         // code block." An author who indents the continuation of a hard-wrapped
-        // formula is writing prose, and the join must still reach it.
+        // formula is writing prose, and the fold must still reach it.
         //
-        // This is also the shape that would break first if the tracker ever
-        // widened to open a block after a non-blank line: measured, under such a
-        // widening the fold loop's indented-code arm turns THIS test red, and with
-        // that arm removed the same widening merges the "code" line into the
-        // formula with the whole suite still green. The arm is inert today and
-        // load-bearing the moment the predicate moves.
+        // This is also the shape that would break first if the tracker ever widened
+        // to open a block after a non-blank line: measured, under such a widening the
+        // fold loop's indented-code arm turns THIS test red, and with that arm removed
+        // the same widening walks the "code" line into the formula with the whole
+        // suite still green. The arm is inert today and load-bearing the moment the
+        // predicate moves.
         const string text = "Notation: $W_{ij} \\equiv\n    \\lambda_{i}$ tail\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal(0, result.UnrepairableDefectCount);
-        Assert.Equal("Notation: $W_{ij} \\equiv \\lambda_{i}$ tail\n", result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(0, WithoutKnownCorrection(result));
+        Assert.Equal(2, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void ThreeSpaceIndentedWrappedMathIsStillRepaired()
+    public void ThreeSpaceIndentedWrappedMathIsStillDetected()
     {
         // Three columns is one short of a code block, so this is mathematics.
         const string text = "Text.\n\n   $W_{ij} \\equiv\n   \\lambda_{i}$ tail\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal("Text.\n\n   $W_{ij} \\equiv \\lambda_{i}$ tail\n", result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(2, Assert.Single(result.Defects).JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -618,7 +674,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -626,13 +682,13 @@ public sealed class MarkdownMathHealthAnalyzerTests
     {
         // There is no blank line to enter on, so the start of the text has to
         // count as one — otherwise a document that opens with a transcript is
-        // "repaired" on its first two lines.
+        // reported on its first two lines.
         const string text = "    $ echo one\n    $ echo two\n\nDone.\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -655,11 +711,11 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
-    public void CodeBlockEndsAtTheFirstUnindentedLineSoAWrapBelowItStillRepairs()
+    public void CodeBlockEndsAtTheFirstUnindentedLineSoAWrapBelowItIsStillSeen()
     {
         // The exit rule: "any non-blank line with fewer than four spaces of
         // indentation ends the code block immediately." Without it the block runs
@@ -669,8 +725,10 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(1, result.RepairableDefectCount);
-        Assert.Equal("Run this:\n\n    $ echo one\n\nNotation: $a + b$ tail\n", result.RepairedText);
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(5, Assert.Single(result.Defects).LineNumber);
+        Assert.Equal(2, result.Defects[0].JoinedLineCount);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -686,15 +744,13 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // the same way from both callers.
         //
         // What this does NOT pin is that the freeze is harmless. It errs toward
-        // NOT code, and that direction is safe only in the RENDERER, where not-code
-        // costs at worst a leaked placeholder token. In THIS analyzer not-code
-        // means the line IS scanned and the wrap-join may fold it — measured,
-        // "Text." / fence / "    $ echo one" / "    $ echo two" is repaired to
-        // "    $ echo one $ echo two", merging two shell commands into one line the
-        // reader would copy and run. The freeze's not-code direction is the
-        // DESTRUCTIVE one here. That path is filed as
+        // NOT code: measured, "Text." / fence / "    $ echo one" / "    $ echo two"
+        // is folded into one accumulated line and reported as a known correction.
+        // That path is filed as
         // work-items/bugs/2026-08-20-health-analyzer-repair-merges-indented-code-lines.md
-        // and is not fixed by this change.
+        // and is not fixed by this change. Under this contract it can no longer
+        // WRITE that line — the fold produces no text — but a wrong report is still
+        // a wrong report.
         const string text =
             "Text.\n"
             + "\n"
@@ -710,7 +766,7 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
         Assert.False(result.HasDefects);
-        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(text, ApplyAll(result));
     }
 
     [Fact]
@@ -723,9 +779,8 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // below became "Notation: $W = $$ E = mc^2 $$ x$ tail" and the rendered
         // document went from three blocks (paragraph, math, paragraph) to one.
         //
-        // Asserted on the repaired TEXT, byte for byte, because the defect COUNT
-        // never showed the damage — the destroyed version reported a tidy
-        // "1 repairable defect" and read like a successful repair.
+        // JoinedLineCount == 1 on every defect is what pins the break now that the
+        // accumulated text is not observable: the fold consumed nothing.
         const string text =
             "Notation: $W =\n"
             + "$$ E = mc^2 $$\n"
@@ -733,29 +788,30 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(text, result.RepairedText);
-        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.All(result.Defects, defect => Assert.Equal(1, defect.JoinedLineCount));
     }
 
     [Fact]
     public void AListItemBelowAnOpenSpanIsNotAContinuationSoBothPricesSurvive()
     {
-        // Rule G. The join strips WHITESPACE from the line it appends, and a list
+        // Rule G. The fold strips WHITESPACE from the line it appends, and a list
         // marker is not whitespace, so it used to survive into the middle of the
-        // joined line: these two items became "- Basic $20 - Pro $30", out of which
-        // the renderer built a formula reading "20 - Pro" — fabricated entirely
-        // from the second line's marker. A pricing document of list items carrying
-        // prices is the exact shape this destroys.
+        // accumulated line: these two items became "- Basic $20 - Pro $30", out of
+        // which the renderer built a formula reading "20 - Pro" — fabricated entirely
+        // from the second line's marker.
         const string text = "- Basic $20\n- Pro $30\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(text, result.RepairedText);
-        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.All(result.Defects, defect => Assert.Equal(1, defect.JoinedLineCount));
     }
 
     [Fact]
-    public void AQuotedContinuationIsRefusedWhileALazyOneStillRepairs()
+    public void AQuotedContinuationIsRefusedWhileALazyOneStillFolds()
     {
         // THE discrimination rule G exists to make: same quote, same formula, and
         // the two differ only in whether line two carries the marker.
@@ -763,23 +819,23 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // Marked — line two opens a block of its own, so it is not the rest of line
         // one's inline content. Folding it put the marker INSIDE the span, which
         // then closed around "= >", a different formula than the author wrote.
-        // Refuse instead: no repair offered, source untouched.
         const string marked = "> Text $E =\n> mc^2$ more.\n";
 
         var markedResult = MarkdownMathHealthAnalyzer.Analyze(marked);
 
-        Assert.Equal(marked, markedResult.RepairedText);
-        Assert.Equal(0, markedResult.RepairableDefectCount);
+        Assert.Equal(marked, ApplyAll(markedResult));
+        Assert.Equal(0, KnownCorrections(markedResult));
+        Assert.All(markedResult.Defects, defect => Assert.Equal(1, defect.JoinedLineCount));
 
         // Lazy — line two carries no marker, so markdown reads it as a lazy
-        // continuation of the quoted paragraph. It IS the rest of the span, and the
-        // repair this pass exists for must still happen.
+        // continuation of the quoted paragraph. It IS the rest of the span.
         const string lazy = "> Text $E =\nmc^2$ more.\n";
 
         var lazyResult = MarkdownMathHealthAnalyzer.Analyze(lazy);
 
-        Assert.Equal("> Text $E = mc^2$ more.\n", lazyResult.RepairedText);
-        Assert.Equal(1, lazyResult.RepairableDefectCount);
+        Assert.Equal(lazy, ApplyAll(lazyResult));
+        Assert.Equal(1, KnownCorrections(lazyResult));
+        Assert.Equal(2, Assert.Single(lazyResult.Defects).JoinedLineCount);
     }
 
     [Fact]
@@ -795,10 +851,10 @@ public sealed class MarkdownMathHealthAnalyzerTests
         var deeperResult = MarkdownMathHealthAnalyzer.Analyze(deeper);
         var nestedResult = MarkdownMathHealthAnalyzer.Analyze(nested);
 
-        Assert.Equal(deeper, deeperResult.RepairedText);
-        Assert.Equal(0, deeperResult.RepairableDefectCount);
-        Assert.Equal(nested, nestedResult.RepairedText);
-        Assert.Equal(0, nestedResult.RepairableDefectCount);
+        Assert.Equal(deeper, ApplyAll(deeperResult));
+        Assert.Equal(0, KnownCorrections(deeperResult));
+        Assert.Equal(nested, ApplyAll(nestedResult));
+        Assert.Equal(0, KnownCorrections(nestedResult));
     }
 
     [Fact]
@@ -814,23 +870,24 @@ public sealed class MarkdownMathHealthAnalyzerTests
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(text, result.RepairedText);
-        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.All(result.Defects, defect => Assert.Equal(1, defect.JoinedLineCount));
     }
 
     [Fact]
-    public void MathWrappedInsideAListItemStillRepairs()
+    public void MathWrappedInsideAListItemStillFolds()
     {
         // THE GUARD against an over-broad rule G. The continuation here is indented
         // under a list item and carries no marker of its own, so it is genuinely
-        // the rest of the span. The formula corpus is full of this shape; refusing
-        // it would break the repair this pass exists for.
+        // the rest of the span.
         const string text = "- item\n\n    $E =\n    mc^2$ done.\n";
 
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal("- item\n\n    $E = mc^2$ done.\n", result.RepairedText);
-        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(2, Assert.Single(result.Defects).JoinedLineCount);
     }
 
     [Fact]
@@ -838,17 +895,19 @@ public sealed class MarkdownMathHealthAnalyzerTests
     {
         // Second half of the guard: rule G keys on the CONTINUATION line opening a
         // block, never on the line being folded FROM. A wrap that starts on a list
-        // item still repairs, and a multi-line wrap still folds all the way.
+        // item still folds, and a multi-line wrap still folds all the way.
         const string onListLine = "- item $a +\n  b$ tail\n";
         const string threeLines = "Text $a +\nb +\nc$ tail\n";
 
         var onListLineResult = MarkdownMathHealthAnalyzer.Analyze(onListLine);
         var threeLinesResult = MarkdownMathHealthAnalyzer.Analyze(threeLines);
 
-        Assert.Equal("- item $a + b$ tail\n", onListLineResult.RepairedText);
-        Assert.Equal(1, onListLineResult.RepairableDefectCount);
-        Assert.Equal("Text $a + b + c$ tail\n", threeLinesResult.RepairedText);
-        Assert.Equal(1, threeLinesResult.RepairableDefectCount);
+        Assert.Equal(onListLine, ApplyAll(onListLineResult));
+        Assert.Equal(1, KnownCorrections(onListLineResult));
+        Assert.Equal(2, Assert.Single(onListLineResult.Defects).JoinedLineCount);
+        Assert.Equal(threeLines, ApplyAll(threeLinesResult));
+        Assert.Equal(1, KnownCorrections(threeLinesResult));
+        Assert.Equal(3, Assert.Single(threeLinesResult.Defects).JoinedLineCount);
     }
 
     [Theory]
@@ -863,38 +922,39 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // Rule G's leaf half. Measured against Markdig 1.3.2 — the parser this
         // repository ships — every one of these parses as a paragraph followed by
         // a HEADING, so line two is not the rest of line one's inline content.
-        // The join strips only whitespace, so folding it dragged the hashes into
+        // The fold strips only whitespace, so walking it dragged the hashes into
         // mid-line: "Text $a + # Heading b$ here", one paragraph carrying a
-        // formula the author never wrote, and the heading gone from a file the
-        // banner then OVERWRITES ON DISK.
+        // formula the author never wrote.
         //
         // The shapes here are the ones CommonMark 0.31.2 §4.2 admits: one to six
         // hashes followed by a space, a tab, or the end of line, at up to three
         // spaces of indentation.
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(text, result.RepairedText);
-        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.All(result.Defects, defect => Assert.Equal(1, defect.JoinedLineCount));
     }
 
     [Fact]
-    public void AHashThatOpensNoHeadingStillRepairs()
+    public void AHashThatOpensNoHeadingStillFolds()
     {
         // The other side of the ATX arm, and the reason it counts the run and
         // checks what follows it instead of testing the first character. Markdig
         // parses BOTH of these as one paragraph: "#tag" has no space after the
-        // hash, and seven hashes exceed the six §4.2 allows. Refusing them would
-        // withhold a repair the pass exists for on a line that opens nothing.
+        // hash, and seven hashes exceed the six §4.2 allows.
         const string noSpace = "Text $a +\n#tag b$ here\n";
         const string sevenHashes = "Text $a +\n####### Seven b$ here\n";
 
         var noSpaceResult = MarkdownMathHealthAnalyzer.Analyze(noSpace);
         var sevenResult = MarkdownMathHealthAnalyzer.Analyze(sevenHashes);
 
-        Assert.Equal("Text $a + #tag b$ here\n", noSpaceResult.RepairedText);
-        Assert.Equal(1, noSpaceResult.RepairableDefectCount);
-        Assert.Equal("Text $a + ####### Seven b$ here\n", sevenResult.RepairedText);
-        Assert.Equal(1, sevenResult.RepairableDefectCount);
+        Assert.Equal(noSpace, ApplyAll(noSpaceResult));
+        Assert.Equal(1, KnownCorrections(noSpaceResult));
+        Assert.Equal(2, Assert.Single(noSpaceResult.Defects).JoinedLineCount);
+        Assert.Equal(sevenHashes, ApplyAll(sevenResult));
+        Assert.Equal(1, KnownCorrections(sevenResult));
+        Assert.Equal(2, Assert.Single(sevenResult.Defects).JoinedLineCount);
     }
 
     [Theory]
@@ -915,8 +975,9 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // of it: "Text $a + *** b$ tail".
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(text, result.RepairedText);
-        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.All(result.Defects, defect => Assert.Equal(1, defect.JoinedLineCount));
     }
 
     [Theory]
@@ -940,8 +1001,9 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // refused as an underline, not as a break.
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(text, result.RepairedText);
-        Assert.Equal(0, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(0, KnownCorrections(result));
+        Assert.All(result.Defects, defect => Assert.Equal(1, defect.JoinedLineCount));
     }
 
     [Fact]
@@ -953,75 +1015,78 @@ public sealed class MarkdownMathHealthAnalyzerTests
         // WIDER: "*** b$ here" is not a thematic break — §4.1 needs the line to
         // hold nothing but the markers, and Markdig duly parses it as a single
         // paragraph. It is refused anyway, on the same "could open a block in a
-        // vacuum" bias the list-bullet arm already ships. A repair withheld, not
-        // a rewrite.
+        // vacuum" bias the list-bullet arm already ships.
         const string starRun = "Text $a +\n*** b$ here\n";
 
         var starResult = MarkdownMathHealthAnalyzer.Analyze(starRun);
 
-        Assert.Equal(starRun, starResult.RepairedText);
-        Assert.Equal(0, starResult.RepairableDefectCount);
+        Assert.Equal(starRun, ApplyAll(starResult));
+        Assert.Equal(0, KnownCorrections(starResult));
 
         // NOT WIDER: '=' gets no such bias, because a setext underline is the
         // only block it can open and that requires the rest of the line to be
         // empty. '=' opens a wrapped formula's second line constantly, so
-        // widening it would cost the repair this pass exists for.
+        // widening it would cost the detection this pass exists for.
         const string equalsRun = "Notation: $y\n= mc^2$ done.\n";
         const string equalsThree = "Notation: $y\n=== mc^2$ done.\n";
 
         var equalsResult = MarkdownMathHealthAnalyzer.Analyze(equalsRun);
         var equalsThreeResult = MarkdownMathHealthAnalyzer.Analyze(equalsThree);
 
-        Assert.Equal("Notation: $y = mc^2$ done.\n", equalsResult.RepairedText);
-        Assert.Equal(1, equalsResult.RepairableDefectCount);
-        Assert.Equal("Notation: $y === mc^2$ done.\n", equalsThreeResult.RepairedText);
-        Assert.Equal(1, equalsThreeResult.RepairableDefectCount);
+        Assert.Equal(1, KnownCorrections(equalsResult));
+        Assert.Equal(2, Assert.Single(equalsResult.Defects).JoinedLineCount);
+        Assert.Equal(1, KnownCorrections(equalsThreeResult));
+        Assert.Equal(2, Assert.Single(equalsThreeResult.Defects).JoinedLineCount);
     }
 
     [Theory]
-    [InlineData("Notation: $y =\n*x$ done.\n", "Notation: $y = *x$ done.\n")]
-    [InlineData("Notation: $y =\n-x$ done.\n", "Notation: $y = -x$ done.\n")]
-    [InlineData("Notation: $y =\n_x$ done.\n", "Notation: $y = _x$ done.\n")]
-    [InlineData("Notation: $y =\n**x$ done.\n", "Notation: $y = **x$ done.\n")]
-    [InlineData("Notation: $y =\n--x$ done.\n", "Notation: $y = --x$ done.\n")]
-    [InlineData("Notation: $y =\n*-* x$ done.\n", "Notation: $y = *-* x$ done.\n")]
-    [InlineData("Notation: $y =\n= = =$ done.\n", "Notation: $y = = = =$ done.\n")]
-    [InlineData("Notation: $y =\n***x$ done.\n", "Notation: $y = ***x$ done.\n")]
-    [InlineData("Notation: $y =\n___x$ done.\n", "Notation: $y = ___x$ done.\n")]
-    [InlineData("Notation: $y =\n-- x$ done.\n", "Notation: $y = -- x$ done.\n")]
-    [InlineData("Notation: $y =\n** x$ done.\n", "Notation: $y = ** x$ done.\n")]
-    public void TexThatBeginsWithABreakCharacterButOpensNoBlockStillRepairs(string text, string expected)
+    [InlineData("Notation: $y =\n*x$ done.\n")]
+    [InlineData("Notation: $y =\n-x$ done.\n")]
+    [InlineData("Notation: $y =\n_x$ done.\n")]
+    [InlineData("Notation: $y =\n**x$ done.\n")]
+    [InlineData("Notation: $y =\n--x$ done.\n")]
+    [InlineData("Notation: $y =\n*-* x$ done.\n")]
+    [InlineData("Notation: $y =\n= = =$ done.\n")]
+    [InlineData("Notation: $y =\n***x$ done.\n")]
+    [InlineData("Notation: $y =\n___x$ done.\n")]
+    [InlineData("Notation: $y =\n-- x$ done.\n")]
+    [InlineData("Notation: $y =\n** x$ done.\n")]
+    public void TexThatBeginsWithABreakCharacterButOpensNoBlockStillFolds(string text)
     {
         // THE GUARD on the leaf half. A wrapped formula's second line may open
         // with the very characters a thematic break is made of, and Markdig parses
         // every line here as ordinary paragraph text: a run of two is short of the
         // three §4.1 needs, "*-*" is not a run of MATCHING characters, and
-        // "= = =" is not the contiguous run §4.3 needs. Refusing these would eat
-        // mathematics that repairs correctly today, which is the failure this
-        // whole line of work exists to avoid.
+        // "= = =" is not the contiguous run §4.3 needs. Refusing these would drop
+        // detection of mathematics that is genuinely wrapped.
+        //
+        // These rows used to assert the joined TEXT. Nothing produces that text
+        // now, so the oracle is the fold's extent instead: the span closed, having
+        // consumed exactly the two source lines.
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(expected, result.RepairedText);
-        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(2, Assert.Single(result.Defects).JoinedLineCount);
     }
 
     [Theory]
-    [InlineData("Text $a +\n**\nb$ tail\n", "Text $a + ** b$ tail\n")]
-    [InlineData("Text $a +\n__\nb$ tail\n", "Text $a + __ b$ tail\n")]
-    [InlineData("Text $a +\n= = =\nb$ tail\n", "Text $a + = = = b$ tail\n")]
-    public void AMarkerLineTooShortOrTooBrokenToBeABreakStillRepairs(string text, string expected)
+    [InlineData("Text $a +\n**\nb$ tail\n")]
+    [InlineData("Text $a +\n__\nb$ tail\n")]
+    [InlineData("Text $a +\n= = =\nb$ tail\n")]
+    public void AMarkerLineTooShortOrTooBrokenToBeABreakStillFolds(string text)
     {
         // The same guard where the whole line is nothing BUT markers, which is
         // the case the two exact forms decide and the one the shapes above never
         // reach. Markdig parses all three as a single paragraph: "**" and "__"
         // are one short of the three §4.1 needs, and "= = =" is not the CONTIGUOUS
         // run §4.3 needs — a setext underline is one sequence of '=', not several.
-        // Each is one character away from a line that IS refused, which is the
-        // point of pinning them.
+        // Each is one character away from a line that IS refused.
         var result = MarkdownMathHealthAnalyzer.Analyze(text);
 
-        Assert.Equal(expected, result.RepairedText);
-        Assert.Equal(1, result.RepairableDefectCount);
+        Assert.Equal(text, ApplyAll(result));
+        Assert.Equal(1, KnownCorrections(result));
+        Assert.Equal(3, Assert.Single(result.Defects).JoinedLineCount);
     }
 
     [Theory]
@@ -1031,13 +1096,406 @@ public sealed class MarkdownMathHealthAnalyzerTests
     public void ALineWithNothingButIndentationOpensNoLeafBlock(string line)
     {
         // Pins the predicate directly rather than through Analyze, because the
-        // wrap-join breaks on a blank line BEFORE it asks — so no document can
-        // drive this bounds check, and only a direct call can hold it. It is not
+        // fold breaks on a blank line BEFORE it asks — so no document can drive
+        // this bounds check, and only a direct call can hold it. It is not
         // decoration: the scan indexes line[index] straight after, and
         // MarkdownIndentedCodeTracker.OpensLeafBlock is public, so a caller that
         // does not pre-filter blanks would index past the end without it. Answers
         // the same false as OpensBlock does for the same input.
         Assert.False(MarkdownIndentedCodeTracker.OpensLeafBlock(line));
         Assert.False(MarkdownIndentedCodeTracker.OpensBlock(line));
+    }
+
+    // ----------------------------------------------------------------------------
+    // The per-defect edit contract.
+    //
+    // The guarantee these hold is NOT "the analyzer is careful". It is that no
+    // sequence of calls to this Domain surface produces text in which two source
+    // lines have been combined — because the only text-producing member takes a set
+    // of line indices, scatters one line-local substitution across a Split('\n'),
+    // and re-joins. A join is outside that function's range and cannot be brought
+    // inside it by supplying more fixes, different fixes, or a different order.
+    // ----------------------------------------------------------------------------
+
+    [Fact]
+    public void WrappedInlineMathNeverOffersADelimiterFix()
+    {
+        // Every shape that produces a WrappedInlineMath defect: closed and unclosed,
+        // folded and refused, alone and beside a delimiter block. Not one may carry
+        // an applicable edit — producing the text for one means combining two source
+        // lines, which is the class this contract makes unreachable.
+        string[] documents =
+        {
+            "Notation: $W_{ij} \\equiv\n\\lambda_{i}$ tail\n",
+            "$a +\nb +\nc$ done\n",
+            "$a +\nb plain\nc plain\n",
+            "$a +\n\nb plain\n",
+            "- Basic $20\n- Pro $30\n",
+            "> Text $E =\n> mc^2$ more.\n",
+            "Notation: $W =\n$$ E = mc^2 $$\nx$ tail\n",
+            "\\[\na = b\n\\]\nNote $x +\ny$ tail\n",
+        };
+
+        foreach (var text in documents)
+        {
+            var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+            // Not vacuous: each document really does produce the class.
+            Assert.Contains(
+                result.Defects,
+                defect => defect.Kind == MarkdownMathDefectKind.WrappedInlineMath);
+            Assert.All(
+                result.Defects.Where(defect => defect.Kind == MarkdownMathDefectKind.WrappedInlineMath),
+                defect => Assert.Empty(defect.DelimiterFixes));
+        }
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesNeverChangesLineCount()
+    {
+        // Over EVERY subset of a five-fix document, not a sampled few. A line-count
+        // change here is the pass-2-reachability alarm.
+        const string text =
+            "\\[\na = b\n\\]\n\nprose $x +\ny$ tail\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
+        Assert.Equal(5, fixes.Length);
+
+        var expected = text.Split('\n').Length;
+        for (var mask = 0; mask < 1 << fixes.Length; mask++)
+        {
+            var bits = mask;
+            var subset = fixes.Where((_, index) => (bits & (1 << index)) != 0).ToArray();
+
+            Assert.Equal(
+                expected,
+                MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, subset).Split('\n').Length);
+        }
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesTouchesOnlyNamedLinesAndOnlyDelimiters()
+    {
+        const string text =
+            "\\[\na = b\n\\]\n\nprose $x +\ny$ tail\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
+        var source = text.Split('\n');
+
+        for (var mask = 0; mask < 1 << fixes.Length; mask++)
+        {
+            var bits = mask;
+            var subset = fixes.Where((_, index) => (bits & (1 << index)) != 0).ToArray();
+            var named = subset.Select(fix => fix.LineIndex).ToHashSet();
+            var applied = MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, subset).Split('\n');
+
+            for (var line = 0; line < source.Length; line++)
+            {
+                // A deliberately INDEPENDENT restatement of the substitution, not a
+                // call back into the code under test.
+                var expected = named.Contains(line)
+                    ? source[line].Replace("\\[", "$$", StringComparison.Ordinal)
+                        .Replace("\\]", "$$", StringComparison.Ordinal)
+                    : source[line];
+
+                Assert.Equal(expected, applied[line]);
+            }
+        }
+    }
+
+    [Fact]
+    public void ApplyingNoFixesReturnsTheSourceByteForByte()
+    {
+        string[] samples =
+        {
+            string.Empty,
+            "a",
+            "a\n",
+            "a\r\nb\r\n",
+            "\n\n\n",
+            "x\ny\rz\n",
+            "mixed\r\nlf\nno trailing newline",
+            "\\[\nx\n\\]\n",
+        };
+
+        foreach (var text in samples)
+        {
+            var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+            Assert.Equal(
+                text,
+                MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+                    result,
+                    Array.Empty<MarkdownDelimiterFix>()));
+        }
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesIsOrderIndependentAndIdempotent()
+    {
+        const string text = "\\[\na = b\n\\]\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToList();
+        Assert.Equal(5, fixes.Count);
+
+        var forward = MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, fixes);
+        var reversed = MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, Enumerable.Reverse(fixes));
+        var shuffled = MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+            result,
+            new[] { fixes[3], fixes[0], fixes[4], fixes[2], fixes[1] });
+        var duplicated = MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, fixes.Concat(fixes));
+
+        Assert.Equal(forward, reversed);
+        Assert.Equal(forward, shuffled);
+        Assert.Equal(forward, duplicated);
+        Assert.Equal("$$\na = b\n$$\n\n$$ E = mc^2 $$\n\n$$\nc = d\n$$\n", forward);
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesAppliesOnlyTheChosenSubset()
+    {
+        // Partial application is the entire purpose of this contract. A validation
+        // that closed the foreign-fix hole by refusing subsets would be a worse
+        // defect than the hole.
+        const string text = "prose\n\\[\nx\n\\]\nprose\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var fixes = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
+        Assert.Equal(2, fixes.Length);
+
+        Assert.Equal(
+            "prose\n$$\nx\n\\]\nprose\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { fixes[0] }));
+        Assert.Equal(
+            "prose\n\\[\nx\n$$\nprose\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { fixes[1] }));
+        Assert.Equal(
+            "prose\n$$\nx\n$$\nprose\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, fixes));
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesRefusesAFixFromAnotherDocument()
+    {
+        // The attack a review executed against an earlier draft of this contract.
+        // Document A is fenced, so pass 1 deliberately mints nothing for it; document
+        // B is the same shape unfenced, so it mints [1, 3]. Binding the TEXT to the
+        // result is not enough — B's fixes are legitimate instances, and without
+        // membership validation they apply to A and land a substitution INSIDE the
+        // fence. The staleness gate cannot see it: A is unchanged.
+        const string fenced = "```\n\\[\nx\n\\]\n```\n";
+        const string plain = "prose\n\\[\nx\n\\]\nprose\n";
+
+        var a = MarkdownMathHealthAnalyzer.Analyze(fenced);
+        var b = MarkdownMathHealthAnalyzer.Analyze(plain);
+
+        Assert.All(a.Defects, defect => Assert.Empty(defect.DelimiterFixes));
+        var foreign = b.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
+        Assert.Equal("1,3", string.Join(",", foreign.Select(fix => fix.LineIndex)));
+
+        var error = Assert.Throws<ArgumentException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(a, foreign));
+
+        Assert.Contains("line index 1", error.Message, StringComparison.Ordinal);
+        Assert.Equal(fenced, a.SourceText);
+        Assert.Equal(fenced, ApplyAll(a));
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesRefusesAnIndexThisResultDidNotMint()
+    {
+        // Aiming is trivial and this contract does not claim otherwise: a synthesized
+        // document of k blank lines above a \[ block makes the analyzer mint a
+        // legitimate fix at index k, for any k. An out-of-range index needs no
+        // separate rule — it is refused by the same membership check.
+        const string target = "prose\n\\[\nx\n\\]\nprose\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(target);
+        var far = MarkdownMathHealthAnalyzer.Analyze(new string('\n', 99) + "\\[\nx\n\\]\n");
+        var beyond = far.Defects
+            .SelectMany(defect => defect.DelimiterFixes)
+            .First(fix => fix.LineIndex == 99);
+
+        var error = Assert.Throws<ArgumentException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { beyond }));
+
+        Assert.Contains("line index 99", error.Message, StringComparison.Ordinal);
+        Assert.Equal(target, result.SourceText);
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesRefusesBeforeApplyingAnything()
+    {
+        // Refusal is all-or-nothing: one bad fix in a set of good ones leaves the
+        // source untouched rather than half-written.
+        const string target = "prose\n\\[\nx\n\\]\nprose\n";
+        const string other = "\\[ E = mc^2 \\]\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(target);
+        var good = result.Defects.SelectMany(defect => defect.DelimiterFixes).ToArray();
+        var foreign = MarkdownMathHealthAnalyzer.Analyze(other)
+            .Defects.SelectMany(defect => defect.DelimiterFixes)
+            .Single();
+
+        Assert.Throws<ArgumentException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, good.Append(foreign)));
+        Assert.Equal(target, result.SourceText);
+    }
+
+    [Fact]
+    public void ApplyDelimiterFixesThrowsOnNullArguments()
+    {
+        var result = MarkdownMathHealthAnalyzer.Analyze("\\[\nx\n\\]\n");
+
+        Assert.Throws<ArgumentNullException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+                null!,
+                Array.Empty<MarkdownDelimiterFix>()));
+        Assert.Throws<ArgumentNullException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, null!));
+        Assert.Throws<ArgumentException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+                result,
+                new MarkdownDelimiterFix[] { null! }));
+    }
+
+    [Fact]
+    public void Pass2SeesTheDelimiterConvertedTextNotTheOriginal()
+    {
+        // The most dangerous line of this contract's implementation, and one that is
+        // invisible in a diff. Pass 1's fixes are staged BEFORE pass 2 runs: the "\["
+        // line becomes "$$", which pass 2 reads as a display toggle and skips. Run
+        // pass 2 on the ORIGINAL text and it walks into the formula body counting '$'
+        // — measured, this exact document then reports a WrappedInlineMath defect
+        // spanning the closing delimiter and the prose after it.
+        const string text = "prose\n\\[\n$x + y\n\\]\nprose\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.DoesNotContain(
+            result.Defects,
+            defect => defect.Kind == MarkdownMathDefectKind.WrappedInlineMath);
+        var defect = Assert.Single(result.Defects);
+        Assert.Equal(MarkdownMathDefectKind.LatexDisplayMath, defect.Kind);
+        Assert.Equal(2, defect.LineNumber);
+    }
+
+    [Fact]
+    public void DefectsAreOrderedByLineAcrossBothPasses()
+    {
+        // The two passes each report ascending, but they report DIFFERENT lines, so a
+        // plain concatenation is not ordered: pass 1 finds line 4, pass 2 finds lines
+        // 1 and 8, and concatenating gives 4, 1, 8. The merge is what makes the
+        // listing ascending, and it is declared rather than inherited — the previous
+        // implementation used List.Sort, which is unstable.
+        const string text =
+            "Note $a +\n"     // 1  pass 2
+            + "b$ tail\n"     // 2
+            + "\n"            // 3
+            + "\\[\n"         // 4  pass 1
+            + "x = y\n"       // 5
+            + "\\]\n"         // 6
+            + "\n"            // 7
+            + "More $c +\n"   // 8  pass 2
+            + "d$ end\n";     // 9
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal("1,4,8", string.Join(",", result.Defects.Select(defect => defect.LineNumber)));
+        Assert.Equal(
+            "WrappedInlineMath,LatexDisplayMath,WrappedInlineMath",
+            string.Join(",", result.Defects.Select(defect => defect.Kind)));
+    }
+
+    [Fact]
+    public void AnalyzeReturnsTheCallersOwnStringInstance()
+    {
+        // The result's SourceText IS the caller's string, not a copy of it: the fixes
+        // and the text they apply to are one value, and the scan on every document
+        // open and tab switch allocates no document-sized string.
+        var clean = Fresh("nothing to see here\n");
+        var withFixes = Fresh("\\[\nx\n\\]\n");
+        var withWrap = Fresh("$a +\nb$ tail\n");
+
+        Assert.Same(clean, MarkdownMathHealthAnalyzer.Analyze(clean).SourceText);
+        Assert.Same(withFixes, MarkdownMathHealthAnalyzer.Analyze(withFixes).SourceText);
+        Assert.Same(withWrap, MarkdownMathHealthAnalyzer.Analyze(withWrap).SourceText);
+    }
+
+    [Fact]
+    public void TheOnlyPublicMembersReturningTextAreSourceTextAndApplyDelimiterFixes()
+    {
+        // A surface LOCK, not a behavioural test. A free-text overload added BESIDE
+        // the current signature is never executed by the behavioural guards above, so
+        // they pass untouched — it is an addition, not a mutation, and only an
+        // assertion over the SET of public members catches one.
+        //
+        // Widening the expected set is a DESIGN change, not a test edit. An
+        // implementation that makes this green by adding a name has defeated it.
+        string[] compilerGenerated = { "ToString", "PrintMembers", "Equals", "GetHashCode", "<Clone>$" };
+
+        Type[] types =
+        {
+            typeof(MarkdownDelimiterFix),
+            typeof(MarkdownMathDefect),
+            typeof(MarkdownMathHealthResult),
+            typeof(MarkdownMathHealthAnalyzer),
+        };
+
+        const BindingFlags flags =
+            BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+        var returningText = types
+            .SelectMany(type => type
+                .GetMethods(flags)
+                .Where(method => method.ReturnType == typeof(string))
+                .Where(method => !compilerGenerated.Contains(method.Name, StringComparer.Ordinal))
+                .Select(method => type.Name + "." + method.Name))
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+
+        Assert.Equal(
+            "MarkdownMathHealthAnalyzer.ApplyDelimiterFixes | MarkdownMathHealthResult.get_SourceText",
+            string.Join(" | ", returningText));
+
+        // A public string FIELD would return text without being a method.
+        Assert.DoesNotContain(
+            types.SelectMany(type => type.GetFields(flags)),
+            field => field.FieldType == typeof(string));
+    }
+
+    [Fact]
+    public void ADelimiterFixCannotBeConstructedFromOutsideTheAnalyzersAssembly()
+    {
+        // Narrower than "a caller cannot aim a fix", which is false and is not claimed
+        // (see ApplyDelimiterFixesRefusesAnIndexThisResultDidNotMint). What this holds
+        // is that no fix is invented from nothing: every one corresponds to a delimiter
+        // line in some document the analyzer actually read.
+        //
+        // A record CLASS, not a struct: a struct always has an implicit public
+        // parameterless constructor, so default(T) would be a caller-fabricated fix
+        // aimed at line 0.
+        Assert.Empty(typeof(MarkdownDelimiterFix).GetConstructors(
+            BindingFlags.Public | BindingFlags.Instance));
+        Assert.False(typeof(MarkdownDelimiterFix).IsValueType);
+    }
+
+    [Fact]
+    public void MarkMelloDomainExposesInternalsToNoAssembly()
+    {
+        // The absent InternalsVisibleTo is a PROTECTED SURFACE. The guarantee above —
+        // that only the analyzer mints a fix — rests on it, and an engineer who adds
+        // one in order to unit-test the private applier core would reopen the boundary
+        // without knowing it was one. Two such attributes exist in this tree for other
+        // projects, so adding one here is a one-line, precedented change.
+        var exposed = typeof(MarkdownMathHealthAnalyzer).Assembly
+            .GetCustomAttributes<InternalsVisibleToAttribute>()
+            .Select(attribute => attribute.AssemblyName)
+            .ToArray();
+
+        Assert.Empty(exposed);
     }
 }
