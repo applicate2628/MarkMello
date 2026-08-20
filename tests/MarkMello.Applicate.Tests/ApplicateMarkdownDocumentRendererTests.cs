@@ -574,4 +574,218 @@ public sealed class ApplicateMarkdownDocumentRendererTests
         var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
         Assert.Equal("mkdir build", math.Tex);
     }
+
+    // --- INDENTED code blocks: the other scanning boundary ---
+    //
+    // The pre-tokenizer has always copied a FENCED block verbatim. It had no
+    // notion of an INDENTED one, so '    $ mkdir build $ cd build' was tokenized,
+    // Markdig then parsed the line as a code block, and RestoreInlineMath — which
+    // walks inline containers only — could never reach inside it. The reader was
+    // shown '@@APPLICATE_MATH_0@@ cd build' and the command was unrecoverable.
+    //
+    // These fixtures deliberately build their markdown from explicit "\n" pieces
+    // rather than a raw string literal: the whole subject is leading whitespace,
+    // and a raw literal's closing-delimiter indentation rule would make the real
+    // column count invisible at the call site.
+    //
+    // Every one of these strings is a NORMAL C# string, so '\n' is a newline and
+    // the four leading spaces are four real spaces.
+    //
+    // Several fixtures below carry the span '$\sim$51' rather than a prettier
+    // formula, and that choice is load-bearing. The tracker changes only whether a
+    // span is TOKENIZED; it never changes how Markdig divides the text into
+    // blocks. And for a span Markdig considers well formed ('$M_{x}=1$', even
+    // '$ mkdir build $') Markdig's own math extension re-claims it, so declining
+    // to tokenize is invisible in the tree — measured, not assumed. The ONLY spans
+    // where the pre-tokenizer's verdict is decisive are the ones Markdig declines:
+    // a closing '$' followed by a digit ('$\sim$51', '$\le$3', '$\times$30' — the
+    // corpus idiom the delimiter rule exists to protect). Those spans are
+    // therefore the only fixtures that can tell a correct boundary from a broken
+    // one, and a test written with a well-formed span instead is green under a
+    // mutation that eats list mathematics.
+
+    [Fact]
+    public void RenderKeepsAnIndentedCodeBlockLiteralInsteadOfMintingAMathToken()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "Then configure, compile, and install the deal.II library with:\n"
+            + "\n"
+            + "    $ mkdir build $ cd build\n"
+            + "    $ cmake -DCMAKE_INSTALL_PREFIX=/path $ make install    (alternatively $ make -jN install) $ make test\n"
+            + "\n"
+            + "To build from the repository, execute the following commands first:\n"
+            + "\n"
+            + "    $ git clone https://github.com/dealii/dealii $ cd dealii\n");
+
+        var codeBlocks = document.Blocks.OfType<MarkdownCodeBlock>().ToList();
+        Assert.Equal(2, codeBlocks.Count);
+        Assert.Contains("$ mkdir build $ cd build", codeBlocks[0].Code, StringComparison.Ordinal);
+        Assert.Contains("$ cmake -DCMAKE_INSTALL_PREFIX=/path $ make install", codeBlocks[0].Code, StringComparison.Ordinal);
+        Assert.Contains("$ git clone https://github.com/dealii/dealii $ cd dealii", codeBlocks[1].Code, StringComparison.Ordinal);
+
+        // The point of the fix: the placeholder is never MINTED on these lines, so
+        // there is nothing for a restore pass to have missed.
+        Assert.All(codeBlocks, code => Assert.DoesNotContain("@@APPLICATE_MATH_", code.Code, StringComparison.Ordinal));
+        Assert.Empty(document.Blocks.OfType<ApplicateMathBlock>());
+    }
+
+    // Regression guard on the behaviour that already worked: a FENCED block still
+    // keeps its literal '$…$'. The indented-code tracker sits AFTER the fence
+    // branch and must not disturb it.
+    [Fact]
+    public void RenderStillKeepsAFencedCodeBlockLiteral()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "Then run:\n"
+            + "\n"
+            + "```text\n"
+            + "$ mkdir build $ cd build\n"
+            + "```\n");
+
+        var code = Assert.Single(document.Blocks.OfType<MarkdownCodeBlock>());
+        Assert.Contains("$ mkdir build $ cd build", code.Code, StringComparison.Ordinal);
+        Assert.DoesNotContain("@@APPLICATE_MATH_", code.Code, StringComparison.Ordinal);
+    }
+
+    // THE test this fix exists not to break. A four-space-indented continuation
+    // paragraph inside a list item is prose, not code — CommonMark: "if there is
+    // any ambiguity between an interpretation of indentation as a code block and
+    // as indicating that material belongs to a list item, the list item
+    // interpretation takes precedence". The formula corpus is full of exactly this
+    // shape (a bullet list, a blank line, then an indented formula line), so a
+    // predicate that called this code would destroy real mathematics — a far worse
+    // outcome than the leak it would close.
+    [Fact]
+    public void RenderStillTreatsFourSpaceIndentedMathInsideAListItemAsMath()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "- first $a$\n"
+            + "- second\n"
+            + "\n"
+            + "    $\\sim$51 tail\n");
+
+        var list = Assert.Single(document.Blocks.OfType<MarkdownListBlock>());
+        Assert.Empty(list.Items.SelectMany(item => item.Blocks).OfType<MarkdownCodeBlock>());
+
+        var continuation = list.Items[^1].Blocks.OfType<MarkdownParagraphBlock>().Last();
+        var math = Assert.Single(continuation.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal("\\sim", math.Tex);
+    }
+
+    // The rule chosen for an indented line with NO blank line before it: it is NOT
+    // code. CommonMark — "an indented code block cannot interrupt a paragraph, so
+    // there must be a blank line between a paragraph and a following indented code
+    // block" — and Markdig agrees, folding the line into the paragraph as a lazy
+    // continuation. So the span must stay tokenized and come back as mathematics;
+    // treating it as code here would silently eat it.
+    [Fact]
+    public void RenderTreatsAnIndentedLineThatCannotInterruptAParagraphAsProse()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "Then run:\n"
+            + "    $\\sim$51 tail\n");
+
+        Assert.Empty(document.Blocks.OfType<MarkdownCodeBlock>());
+        var paragraph = Assert.IsType<MarkdownParagraphBlock>(Assert.Single(document.Blocks));
+        var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal("\\sim", math.Tex);
+    }
+
+    // CommonMark "Tabs": tabs are not expanded in the line, but "in contexts where
+    // spaces help to define block structure, tabs behave as if they were replaced
+    // by spaces with a tab stop of 4 characters". One leading tab is therefore four
+    // columns and opens an indented code block.
+    [Fact]
+    public void RenderKeepsATabIndentedCodeBlockLiteral()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "Then run:\n"
+            + "\n"
+            + "\t$ mkdir build $ cd build\n");
+
+        var code = Assert.Single(document.Blocks.OfType<MarkdownCodeBlock>());
+        Assert.Contains("$ mkdir build $ cd build", code.Code, StringComparison.Ordinal);
+        Assert.DoesNotContain("@@APPLICATE_MATH_", code.Code, StringComparison.Ordinal);
+    }
+
+    // There is no preceding line at the start of the scanned text, so there is no
+    // paragraph to interrupt and the block opens immediately. The trailing "After"
+    // also pins the exit rule: "any non-blank line with fewer than four spaces of
+    // indentation ends the code block immediately".
+    [Fact]
+    public void RenderKeepsAnIndentedCodeBlockAtTheStartOfTheDocumentLiteral()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "    $ mkdir build $ cd build\n"
+            + "\n"
+            + "After $\\sim$51\n");
+
+        var code = Assert.Single(document.Blocks.OfType<MarkdownCodeBlock>());
+        Assert.Contains("$ mkdir build $ cd build", code.Code, StringComparison.Ordinal);
+        Assert.DoesNotContain("@@APPLICATE_MATH_", code.Code, StringComparison.Ordinal);
+
+        // The trailing line is what pins the EXIT rule: it is back at column 0, so
+        // the block is over and its span must be tokenized again.
+        var after = Assert.Single(document.Blocks.OfType<MarkdownParagraphBlock>());
+        Assert.Contains(after.Inlines.OfType<MarkdownTextInline>(), text => text.Text.Contains("After", StringComparison.Ordinal));
+        var afterMath = Assert.Single(after.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal("\\sim", afterMath.Tex);
+    }
+
+    // The list latch has to CLEAR, or the fix would be dead in every document that
+    // opens a list before its first indented block — which is most of them. After a
+    // blank line, a column-0 line that is not a list marker can be neither list
+    // content nor a lazy continuation, so the list is definitively over and
+    // indented-code detection resumes.
+    [Fact]
+    public void RenderResumesIndentedCodeDetectionOnceTheListHasClosed()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "- item $a$\n"
+            + "\n"
+            + "Plain paragraph.\n"
+            + "\n"
+            + "    $ mkdir build $ cd build\n");
+
+        var list = Assert.Single(document.Blocks.OfType<MarkdownListBlock>());
+        var itemMath = Assert.Single(list.Items.Single().Blocks.OfType<MarkdownParagraphBlock>().Single().Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal("a", itemMath.Tex);
+
+        var code = Assert.Single(document.Blocks.OfType<MarkdownCodeBlock>());
+        Assert.Contains("$ mkdir build $ cd build", code.Code, StringComparison.Ordinal);
+        Assert.DoesNotContain("@@APPLICATE_MATH_", code.Code, StringComparison.Ordinal);
+    }
+
+    // Three columns is below the threshold, so this is an ordinary paragraph and
+    // its span is mathematics. Guards the four-column constant against being
+    // loosened to "any indentation".
+    [Fact]
+    public void RenderStillTreatsAThreeSpaceIndentedSpanAsMath()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render(
+            "Then run:\n"
+            + "\n"
+            + "   $\\sim$51 tail\n");
+
+        Assert.Empty(document.Blocks.OfType<MarkdownCodeBlock>());
+        var paragraph = document.Blocks.OfType<MarkdownParagraphBlock>().Last();
+        var math = Assert.Single(paragraph.Inlines.OfType<MarkdownMathInline>());
+        Assert.Equal("\\sim", math.Tex);
+    }
 }

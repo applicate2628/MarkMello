@@ -196,11 +196,23 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
         var result = new StringBuilder(markdown.Length);
         var inFence = false;
         var fenceMarker = string.Empty;
+        var indentedCode = new IndentedCodeTracker();
 
         foreach (var line in ReadLinesWithEndings(markdown))
         {
             var trimmed = line.Trim();
             if (TryToggleFence(trimmed, ref inFence, ref fenceMarker) || inFence)
+            {
+                result.Append(line);
+                continue;
+            }
+
+            // The OTHER kind of code block. A fenced one is copied verbatim above;
+            // an INDENTED one has to be copied verbatim for the same reason and was
+            // not, so '    $ mkdir build $ cd build' minted a token that no restore
+            // pass can ever reach. See IndentedCodeTracker for why the predicate is
+            // deliberately narrower than CommonMark's.
+            if (indentedCode.IsInsideCodeBlock(line))
             {
                 result.Append(line);
                 continue;
@@ -875,6 +887,220 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
         inFence = false;
         fenceMarker = string.Empty;
         return true;
+    }
+
+    /// <summary>
+    /// Tracks, line by line, whether the scan is inside a CommonMark INDENTED code
+    /// block, so <see cref="ProtectInlineMath"/> can copy such a line verbatim
+    /// exactly as it already copies a FENCED one.
+    ///
+    /// <para>Why the boundary has to hold at the TOKENIZER and cannot be repaired
+    /// afterwards: a '$…$' span tokenized on an indented line becomes
+    /// '@@APPLICATE_MATH_n@@', Markdig then parses that line as a code block, and a
+    /// code block's content is not an inline — so <c>RestoreInlineMath</c>, which
+    /// walks inline containers only, never reaches it and the raw placeholder ships
+    /// to the reader. That destroys the line outright: '$ mkdir build $ cd build'
+    /// is unrecoverable from '@@APPLICATE_MATH_0@@ cd build', and copying the block
+    /// yields the token. Teaching the restorer to walk code blocks would only hide
+    /// a tokenizer scanning where it must not; the token must never be MINTED
+    /// there.</para>
+    ///
+    /// <para>The predicate is deliberately a STRICT SUBSET of what CommonMark calls
+    /// indented code, because the two error directions are not symmetric. Skipping
+    /// FEWER lines than the spec leaves the leak on the lines not covered — the
+    /// defect stays exactly as visible as it is today, and no further. Skipping
+    /// MORE lines eats real mathematics: a four-space-indented continuation
+    /// paragraph inside a list item is ordinary prose, and the formula corpus is
+    /// full of it (a bullet list, a blank line, then
+    /// '    $M_{\Gamma,p}[m,n]=\int_{\Gamma_{p}}…$ **(11)**'). Losing those is far
+    /// worse than leaving a leak, so every line this cannot prove is code stays
+    /// TOKENIZED.</para>
+    ///
+    /// <para>Handled, per CommonMark 0.31.2 "Indented code blocks" and "Tabs":
+    /// four or more COLUMNS of indentation, with a tab advancing to the next
+    /// 4-column tab stop rather than counting as one character; entry only after a
+    /// blank line or at the very start of the scanned text, because "an indented
+    /// code block cannot interrupt a paragraph, so there must be a blank line
+    /// between a paragraph and a following indented code block" — which is also
+    /// what keeps a lazy continuation line safe, since a lazy line by definition
+    /// has no blank line before it; exit on the first non-blank line with fewer
+    /// than four columns, because "any non-blank line with fewer than four spaces
+    /// of indentation ends the code block immediately"; blank lines held inside an
+    /// already-open block, since they carry nothing to tokenize either way.</para>
+    ///
+    /// <para>NOT handled, on purpose: indentation inside an open list item or block
+    /// quote. The spec settles that ambiguity against reading it as code — "if
+    /// there is any ambiguity between an interpretation of indentation as a code
+    /// block and as indicating that material belongs to a list item, the list item
+    /// interpretation takes precedence" — and honouring it exactly would mean
+    /// re-deriving every open container's content column here, i.e. re-implementing
+    /// CommonMark's container parser inside a pre-tokenizer. Instead a container
+    /// marker latches this OFF until an unindented, non-marker line following a
+    /// blank line proves the container closed (after a blank line, a column-0 line
+    /// can be neither list content nor a lazy continuation, so the list is over).
+    /// Cost: a genuine indented code block nested in a list still leaks. Benefit:
+    /// list mathematics can never be swallowed.</para>
+    ///
+    /// <para>Also not handled: lines consumed by the fence branch in
+    /// <see cref="ProtectInlineMath"/> are never offered here, so "the previous
+    /// line" can be stale across a fenced block. That staleness only ever errs
+    /// toward tokenizing — an indented line after a CLOSED fence is genuinely
+    /// indented code (a fenced block is not a paragraph, so there is nothing to
+    /// interrupt), and an unclosed fence swallows the rest of the text anyway.</para>
+    ///
+    /// <para>The scope is one SPLIT SEGMENT and not the whole document, which is
+    /// correct rather than a limitation: <see cref="Render"/> hands each segment to
+    /// Markdig on its own, so the block structure this has to predict is the block
+    /// structure of the segment Markdig will actually see.</para>
+    /// </summary>
+    private struct IndentedCodeTracker
+    {
+        private const int CodeIndentColumns = 4;
+        private const int TabStopColumns = 4;
+
+        private bool _inCodeBlock;
+        private bool _previousLineWasBlank;
+        private bool _sawAnyLine;
+        private bool _containerOpen;
+
+        internal bool IsInsideCodeBlock(string line)
+        {
+            if (IsBlank(line))
+            {
+                _previousLineWasBlank = true;
+                _sawAnyLine = true;
+                return _inCodeBlock;
+            }
+
+            var indentColumns = MeasureIndentColumns(line);
+
+            if (_inCodeBlock && indentColumns < CodeIndentColumns)
+            {
+                _inCodeBlock = false;
+            }
+
+            if (!_inCodeBlock)
+            {
+                var opensListItem = OpensListItem(line);
+
+                if (_containerOpen && _previousLineWasBlank && indentColumns == 0 && !opensListItem)
+                {
+                    _containerOpen = false;
+                }
+
+                if (opensListItem || OpensBlockQuote(line))
+                {
+                    _containerOpen = true;
+                }
+                else if (indentColumns >= CodeIndentColumns
+                    && !_containerOpen
+                    && (_previousLineWasBlank || !_sawAnyLine))
+                {
+                    _inCodeBlock = true;
+                }
+            }
+
+            _previousLineWasBlank = false;
+            _sawAnyLine = true;
+            return _inCodeBlock;
+        }
+
+        private static bool IsBlank(string line)
+        {
+            foreach (var character in line)
+            {
+                if (character is not (' ' or '\t' or '\r' or '\n'))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static int MeasureIndentColumns(string line)
+        {
+            var columns = 0;
+            foreach (var character in line)
+            {
+                if (character == ' ')
+                {
+                    columns++;
+                }
+                else if (character == '\t')
+                {
+                    columns += TabStopColumns - (columns % TabStopColumns);
+                }
+                else
+                {
+                    break;
+                }
+
+                if (columns >= CodeIndentColumns)
+                {
+                    break;
+                }
+            }
+
+            return columns;
+        }
+
+        private static bool OpensBlockQuote(string line)
+        {
+            var index = SkipIndent(line);
+            return index < line.Length && line[index] == '>';
+        }
+
+        /// <summary>
+        /// True when the line could open a list item. Over-answering true is the
+        /// safe direction — it only latches the tracker off, which leaves a line
+        /// tokenized — so this checks the marker shape at ANY indentation and does
+        /// not try to tell a bullet from a thematic break ('- - -') or from a
+        /// marker nested deeper than any list actually open.
+        /// </summary>
+        private static bool OpensListItem(string line)
+        {
+            var index = SkipIndent(line);
+            if (index >= line.Length)
+            {
+                return false;
+            }
+
+            if (line[index] is '-' or '+' or '*')
+            {
+                return IsMarkerFollower(line, index + 1);
+            }
+
+            var digits = 0;
+            while (index + digits < line.Length && char.IsAsciiDigit(line[index + digits]))
+            {
+                digits++;
+            }
+
+            if (digits is 0 or > 9)
+            {
+                return false;
+            }
+
+            var delimiter = index + digits;
+            return delimiter < line.Length
+                && line[delimiter] is '.' or ')'
+                && IsMarkerFollower(line, delimiter + 1);
+        }
+
+        private static bool IsMarkerFollower(string line, int index)
+            => index >= line.Length || line[index] is ' ' or '\t' or '\r' or '\n';
+
+        private static int SkipIndent(string line)
+        {
+            var index = 0;
+            while (index < line.Length && line[index] is ' ' or '\t')
+            {
+                index++;
+            }
+
+            return index;
+        }
     }
 
     private static bool TryReadSingleLineDisplayMath(string trimmed, out string tex)
