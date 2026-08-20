@@ -159,6 +159,120 @@ public sealed class MarkdownIndentedCodeTracker
     public static bool OpensBlock(string line)
         => OpensListItem(line) || OpensBlockQuote(line);
 
+    /// <summary>
+    /// True when <paramref name="line"/> opens a LEAF block — an ATX heading, a
+    /// setext heading underline, or a thematic break. Stateless.
+    ///
+    /// <para>SEPARATE FROM <see cref="OpensBlock"/> ON PURPOSE, not folded into
+    /// it. A list item and a block quote open a CONTAINER that goes on to hold
+    /// indented content, which is the whole reason this type latches its code
+    /// detection off on them. None of the three shapes here opens a container: a
+    /// heading, an underline and a break hold nothing. One predicate covering
+    /// both would offer the container latch a set of lines that open no
+    /// container. The two concepts coincide only for the shapes
+    /// <see cref="OpensBlock"/> already covers, so a caller that means "does this
+    /// line start a new block" asks BOTH.</para>
+    ///
+    /// <para>The wrap-join in the document-health analyzer is such a caller, for
+    /// the reason it already calls <see cref="OpensBlock"/>: the join strips only
+    /// WHITESPACE from the line it appends, so folding a line that starts a new
+    /// block drags that line's markup into the middle of the joined line.
+    /// Measured against Markdig 1.3.2, the parser this repository ships,
+    /// "Text $a +" / "# Heading b$ here" parses as a paragraph followed by a
+    /// level-1 heading, and the join produced one paragraph out of it.</para>
+    ///
+    /// <para>Two of the three shapes are exact against CommonMark 0.31.2 and
+    /// against Markdig, checked shape by shape, but for the indentation bound
+    /// the last paragraph gives up on purpose. ATX (§4.2): one to six '#'
+    /// followed by a space, a tab, or the end of line — so "#tag" is not a
+    /// heading and neither is a run of seven, which is what Markdig answers.
+    /// Setext underline (§4.3): one contiguous run of '=' or '-' with nothing
+    /// after it but spaces or tabs, at any length, so a lone '=' counts and
+    /// "= b" does not.</para>
+    ///
+    /// <para>The thematic break (§4.1) is exact for a whole line of three or more
+    /// matching '-', '_' or '*' separated by spaces or tabs, and DELIBERATELY
+    /// WIDER when content follows: a leading run of three or more followed by a
+    /// space or tab answers true, so "*** b$ here" is refused although Markdig
+    /// parses that as a single paragraph. That is the same "could open a block in
+    /// a vacuum" bias <see cref="OpensListItem"/> already ships — it answers on
+    /// the marker shape, not on what the line turns out to be here — and it errs
+    /// the same way, toward a repair withheld rather than a rewrite.</para>
+    ///
+    /// <para>Indentation is unbounded, where the spec allows at most three
+    /// spaces, matching <see cref="OpensListItem"/> for a measured reason:
+    /// "- item a +" / "    # h b tail" parses as a paragraph and a level-1
+    /// HEADING inside the list item, so a three-column bound would answer false
+    /// on a line that does open a heading. Unbounded costs a repair on a
+    /// four-space-indented top-level line; that is the direction that cannot
+    /// rewrite a file.</para>
+    /// </summary>
+    public static bool OpensLeafBlock(string line)
+    {
+        var index = SkipIndent(line);
+        if (index >= line.Length)
+        {
+            return false;
+        }
+
+        var marker = line[index];
+
+        if (marker == '#')
+        {
+            var hashes = CountRun(line, index, '#');
+            return hashes <= 6 && IsMarkerFollower(line, index + hashes);
+        }
+
+        if (marker is not ('=' or '-' or '_' or '*'))
+        {
+            return false;
+        }
+
+        var run = CountRun(line, index, marker);
+        var markers = run;
+        var scan = index + run;
+        while (scan < line.Length)
+        {
+            var character = line[scan];
+            if (character == marker)
+            {
+                markers++;
+            }
+            else if (character is not (' ' or '\t' or '\r' or '\n'))
+            {
+                break;
+            }
+
+            scan++;
+        }
+
+        if (scan == line.Length)
+        {
+            // Nothing on the line but this one marker character and whitespace.
+            if ((marker is '=' or '-') && markers == run)
+            {
+                return true;
+            }
+
+            return marker != '=' && markers >= 3;
+        }
+
+        // Content follows, so neither exact form applies and only the marker
+        // shape is left to answer on.
+        return marker != '=' && run >= 3 && IsMarkerFollower(line, index + run);
+    }
+
+    private static int CountRun(string line, int index, char value)
+    {
+        var run = 0;
+        while (index + run < line.Length && line[index + run] == value)
+        {
+            run++;
+        }
+
+        return run;
+    }
+
     private static bool IsBlank(string line)
     {
         foreach (var character in line)

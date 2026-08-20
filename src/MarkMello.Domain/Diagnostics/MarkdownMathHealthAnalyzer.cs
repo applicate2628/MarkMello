@@ -464,27 +464,43 @@ public static class MarkdownMathHealthAnalyzer
             // and "> Text $E =" + "> mc^2$ more." closed the span around "= >"
             // — a different formula than the author wrote.
             //
-            // STATE WHAT SHIPS, NOT WHAT THE REASONING WOULD JUSTIFY. This is two
-            // marker shapes, not the general "opens a block" predicate the
-            // paragraph above argues for, and it is wrong in BOTH directions:
+            // The rule asks BOTH tracker predicates because "opens a block" is
+            // two concepts there: OpensBlock covers the CONTAINER shapes (list
+            // item, block quote), OpensLeafBlock the leaf ones (ATX heading,
+            // setext underline, thematic break). Only the container half may
+            // latch the tracker's own code detection, which is why they are
+            // separate and why a caller that means "starts a new block" calls
+            // both.
             //
-            //   over-answers: MarkdownIndentedCodeTracker's predicate accepts a
-            //     marker at ANY indentation, and does not know that an ordered
-            //     marker may interrupt a paragraph only when its number is 1. So
-            //     "Text $a +" / "2. b$ tail" and "Notation: $x_1" / "    - x_2$"
-            //     are true continuations that are now refused. Measured, and
-            //     deliberate: the fold cannot tell "after a paragraph" from
-            //     "after a list item" without container tracking, and the
-            //     counter-shape "1. Basic $20" / "2. Pro $30" was DESTROYED
-            //     before this rule existed. A refused repair costs a convenience;
-            //     the alternative costs the user's file.
+            // STATE WHAT SHIPS, NOT WHAT THE REASONING WOULD JUSTIFY. The two
+            // predicates answer on marker SHAPE, not on what the line turns out
+            // to be in this position, so the rule still over-answers:
             //
-            //   under-answers: an ATX heading, a thematic break and a setext
-            //     underline all open blocks and are all still joined —
-            //     "Text $a +" / "# Heading b$ here" still corrupts today.
+            //   a marker at ANY indentation counts, and an ordered marker counts
+            //     whatever its number, where CommonMark lets one interrupt a
+            //     paragraph only when it is 1. So "Text $a +" / "2. b$ tail" and
+            //     "Notation: $x_1" / "    - x_2$" are true continuations that are
+            //     refused. Measured, and deliberate: the fold cannot tell "after
+            //     a paragraph" from "after a list item" without container
+            //     tracking, and the counter-shape "1. Basic $20" / "2. Pro $30"
+            //     was DESTROYED before this rule existed. Unbounded indentation
+            //     is load-bearing for the leaf half too — measured,
+            //     "- item a +" / "    # h b tail" really does open a heading
+            //     inside the list item.
             //
-            // Both gaps are filed; neither is a regression (both behave exactly
-            // as they did before this rule).
+            //   a leading run of three or more "-", "_" or "*" followed by a
+            //     space counts even when content follows, where Markdig parses
+            //     "Text $a +" / "*** b$ here" as ONE paragraph. Refused anyway,
+            //     on the same shape bias.
+            //
+            // A refused repair costs a convenience; the alternative costs the
+            // user's file. The over-answers are filed and are not regressions of
+            // anything but a repair that used to be offered.
+            //
+            // Still joined, measured: a line that only LOOKS like a marker and
+            // is not one — "#tag b$ here" (no space after the hash) and
+            // "####### seven b$ x" (seven hashes) both stay repairable, which is
+            // what Markdig parses them as.
             //
             // The indented-code arm is inert under the shipped predicate (a block
             // can only open after a blank line, and the line being folded from is
@@ -504,6 +520,7 @@ public static class MarkdownMathHealthAnalyzer
                     || IsWholeLineDisplayMath(nextTrimmed)
                     || IsFenceMarkerLine(nextTrimmed)
                     || MarkdownIndentedCodeTracker.OpensBlock(next)
+                    || MarkdownIndentedCodeTracker.OpensLeafBlock(next)
                     || isTableRow[i + 1]
                     || isIndentedCode[i + 1])
                 {

@@ -850,4 +850,194 @@ public sealed class MarkdownMathHealthAnalyzerTests
         Assert.Equal("Text $a + b + c$ tail\n", threeLinesResult.RepairedText);
         Assert.Equal(1, threeLinesResult.RepairableDefectCount);
     }
+
+    [Theory]
+    [InlineData("Text $a +\n# Heading b$ here\n")]
+    [InlineData("Text $a +\n### Deeper b$ here\n")]
+    [InlineData("Text $a +\n###### Six b$ here\n")]
+    [InlineData("Text $a +\n#\nb$ tail\n")]
+    [InlineData("Text $a +\n#\tTab b$ here\n")]
+    [InlineData("Text $a +\n   # Three spaces b$ here\n")]
+    public void AHeadingBelowAnOpenSpanIsNotAContinuationSoTheHeadingSurvives(string text)
+    {
+        // Rule G's leaf half. Measured against Markdig 1.3.2 — the parser this
+        // repository ships — every one of these parses as a paragraph followed by
+        // a HEADING, so line two is not the rest of line one's inline content.
+        // The join strips only whitespace, so folding it dragged the hashes into
+        // mid-line: "Text $a + # Heading b$ here", one paragraph carrying a
+        // formula the author never wrote, and the heading gone from a file the
+        // banner then OVERWRITES ON DISK.
+        //
+        // The shapes here are the ones CommonMark 0.31.2 §4.2 admits: one to six
+        // hashes followed by a space, a tab, or the end of line, at up to three
+        // spaces of indentation.
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, result.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void AHashThatOpensNoHeadingStillRepairs()
+    {
+        // The other side of the ATX arm, and the reason it counts the run and
+        // checks what follows it instead of testing the first character. Markdig
+        // parses BOTH of these as one paragraph: "#tag" has no space after the
+        // hash, and seven hashes exceed the six §4.2 allows. Refusing them would
+        // withhold a repair the pass exists for on a line that opens nothing.
+        const string noSpace = "Text $a +\n#tag b$ here\n";
+        const string sevenHashes = "Text $a +\n####### Seven b$ here\n";
+
+        var noSpaceResult = MarkdownMathHealthAnalyzer.Analyze(noSpace);
+        var sevenResult = MarkdownMathHealthAnalyzer.Analyze(sevenHashes);
+
+        Assert.Equal("Text $a + #tag b$ here\n", noSpaceResult.RepairedText);
+        Assert.Equal(1, noSpaceResult.RepairableDefectCount);
+        Assert.Equal("Text $a + ####### Seven b$ here\n", sevenResult.RepairedText);
+        Assert.Equal(1, sevenResult.RepairableDefectCount);
+    }
+
+    [Theory]
+    [InlineData("Text $a +\n***\nb$ tail\n")]
+    [InlineData("Text $a +\n___\nb$ tail\n")]
+    [InlineData("Text $a +\n----\nb$ tail\n")]
+    [InlineData("Text $a +\n_ _ _\nb$ tail\n")]
+    [InlineData("Text $a +\n***  \nb$ tail\n")]
+    public void AThematicBreakBelowAnOpenSpanIsNotAContinuation(string text)
+    {
+        // CommonMark 0.31.2 §4.1: three or more matching '-', '_' or '*', each
+        // followed optionally by spaces or tabs, and a thematic break CAN
+        // interrupt a paragraph. Markdig agrees on every line here, including the
+        // spaced "_ _ _" spelling — the '*' and '-' spellings of that one were
+        // already refused through the list-bullet arm, the '_' one was not.
+        //
+        // Folding swallowed the break into the paragraph and built a formula out
+        // of it: "Text $a + *** b$ tail".
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, result.RepairableDefectCount);
+    }
+
+    [Theory]
+    [InlineData("Text $a +\n---\nb$ tail\n")]
+    [InlineData("Text $a +\n--\nb$ tail\n")]
+    [InlineData("Text $a +\n===\nb$ tail\n")]
+    [InlineData("Text $a +\n=\nb$ tail\n")]
+    public void ASetextUnderlineBelowAnOpenSpanIsNotAContinuation(string text)
+    {
+        // CommonMark 0.31.2 §4.3: a setext underline is a contiguous run of '='
+        // or of '-' with nothing after it but spaces or tabs, at ANY length — a
+        // lone '=' counts. It does not open the block below; it makes the line
+        // ABOVE a heading, which is the reading that motivates refusing it here:
+        // measured, Markdig parses "Text a +" / "---" as HeadingBlock(2) and
+        // "Text a +" / "===" as HeadingBlock(1). Either way line two is not
+        // inline continuation text.
+        //
+        // §4.3 also settles the overlap with §4.1 — "if a line of dashes ... could
+        // also be interpreted as the underline of a setext heading, the
+        // interpretation as a setext heading takes precedence" — so "---" is
+        // refused as an underline, not as a break.
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(text, result.RepairedText);
+        Assert.Equal(0, result.RepairableDefectCount);
+    }
+
+    [Fact]
+    public void AMarkerRunIsRefusedWithContentAfterItButAnEqualsRunIsNot()
+    {
+        // The one place this rule is deliberately WIDER than the spec, and the
+        // one place it is not, side by side.
+        //
+        // WIDER: "*** b$ here" is not a thematic break — §4.1 needs the line to
+        // hold nothing but the markers, and Markdig duly parses it as a single
+        // paragraph. It is refused anyway, on the same "could open a block in a
+        // vacuum" bias the list-bullet arm already ships. A repair withheld, not
+        // a rewrite.
+        const string starRun = "Text $a +\n*** b$ here\n";
+
+        var starResult = MarkdownMathHealthAnalyzer.Analyze(starRun);
+
+        Assert.Equal(starRun, starResult.RepairedText);
+        Assert.Equal(0, starResult.RepairableDefectCount);
+
+        // NOT WIDER: '=' gets no such bias, because a setext underline is the
+        // only block it can open and that requires the rest of the line to be
+        // empty. '=' opens a wrapped formula's second line constantly, so
+        // widening it would cost the repair this pass exists for.
+        const string equalsRun = "Notation: $y\n= mc^2$ done.\n";
+        const string equalsThree = "Notation: $y\n=== mc^2$ done.\n";
+
+        var equalsResult = MarkdownMathHealthAnalyzer.Analyze(equalsRun);
+        var equalsThreeResult = MarkdownMathHealthAnalyzer.Analyze(equalsThree);
+
+        Assert.Equal("Notation: $y = mc^2$ done.\n", equalsResult.RepairedText);
+        Assert.Equal(1, equalsResult.RepairableDefectCount);
+        Assert.Equal("Notation: $y === mc^2$ done.\n", equalsThreeResult.RepairedText);
+        Assert.Equal(1, equalsThreeResult.RepairableDefectCount);
+    }
+
+    [Theory]
+    [InlineData("Notation: $y =\n*x$ done.\n", "Notation: $y = *x$ done.\n")]
+    [InlineData("Notation: $y =\n-x$ done.\n", "Notation: $y = -x$ done.\n")]
+    [InlineData("Notation: $y =\n_x$ done.\n", "Notation: $y = _x$ done.\n")]
+    [InlineData("Notation: $y =\n**x$ done.\n", "Notation: $y = **x$ done.\n")]
+    [InlineData("Notation: $y =\n--x$ done.\n", "Notation: $y = --x$ done.\n")]
+    [InlineData("Notation: $y =\n*-* x$ done.\n", "Notation: $y = *-* x$ done.\n")]
+    [InlineData("Notation: $y =\n= = =$ done.\n", "Notation: $y = = = =$ done.\n")]
+    [InlineData("Notation: $y =\n***x$ done.\n", "Notation: $y = ***x$ done.\n")]
+    [InlineData("Notation: $y =\n___x$ done.\n", "Notation: $y = ___x$ done.\n")]
+    [InlineData("Notation: $y =\n-- x$ done.\n", "Notation: $y = -- x$ done.\n")]
+    [InlineData("Notation: $y =\n** x$ done.\n", "Notation: $y = ** x$ done.\n")]
+    public void TexThatBeginsWithABreakCharacterButOpensNoBlockStillRepairs(string text, string expected)
+    {
+        // THE GUARD on the leaf half. A wrapped formula's second line may open
+        // with the very characters a thematic break is made of, and Markdig parses
+        // every line here as ordinary paragraph text: a run of two is short of the
+        // three §4.1 needs, "*-*" is not a run of MATCHING characters, and
+        // "= = =" is not the contiguous run §4.3 needs. Refusing these would eat
+        // mathematics that repairs correctly today, which is the failure this
+        // whole line of work exists to avoid.
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(expected, result.RepairedText);
+        Assert.Equal(1, result.RepairableDefectCount);
+    }
+
+    [Theory]
+    [InlineData("Text $a +\n**\nb$ tail\n", "Text $a + ** b$ tail\n")]
+    [InlineData("Text $a +\n__\nb$ tail\n", "Text $a + __ b$ tail\n")]
+    [InlineData("Text $a +\n= = =\nb$ tail\n", "Text $a + = = = b$ tail\n")]
+    public void AMarkerLineTooShortOrTooBrokenToBeABreakStillRepairs(string text, string expected)
+    {
+        // The same guard where the whole line is nothing BUT markers, which is
+        // the case the two exact forms decide and the one the shapes above never
+        // reach. Markdig parses all three as a single paragraph: "**" and "__"
+        // are one short of the three §4.1 needs, and "= = =" is not the CONTIGUOUS
+        // run §4.3 needs — a setext underline is one sequence of '=', not several.
+        // Each is one character away from a line that IS refused, which is the
+        // point of pinning them.
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(expected, result.RepairedText);
+        Assert.Equal(1, result.RepairableDefectCount);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("\t")]
+    public void ALineWithNothingButIndentationOpensNoLeafBlock(string line)
+    {
+        // Pins the predicate directly rather than through Analyze, because the
+        // wrap-join breaks on a blank line BEFORE it asks — so no document can
+        // drive this bounds check, and only a direct call can hold it. It is not
+        // decoration: the scan indexes line[index] straight after, and
+        // MarkdownIndentedCodeTracker.OpensLeafBlock is public, so a caller that
+        // does not pre-filter blanks would index past the end without it. Answers
+        // the same false as OpensBlock does for the same input.
+        Assert.False(MarkdownIndentedCodeTracker.OpensLeafBlock(line));
+        Assert.False(MarkdownIndentedCodeTracker.OpensBlock(line));
+    }
 }

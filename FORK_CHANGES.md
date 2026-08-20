@@ -97,6 +97,10 @@ ships alongside them.
   the formula, which then closed around `= >`. The reader got a formula their author never wrote. The
   same rule fixes it, and it draws the line exactly where it belongs: a *lazy* continuation, one whose second
   line carries no quote marker, is still repaired as before.
+- **A heading written under an unclosed formula is no longer swallowed by the repair.** `Text $a +` followed by
+  `# Heading b$ here` was joined into one line, and the heading stopped being a heading — the rendered document
+  lost it entirely. Headings, horizontal rules and underlined titles now end a repair instead of being absorbed
+  into one.
 - **A table of prices is no longer reported as a broken document.** Opening a document whose tables carry
   figures like `$20` and `$200` raised the banner, and accepting its repair **broke every table in the file**.
   The check reads a line, sees a `$` it thinks was never closed, and proposes to close it — but a table row is a
@@ -160,9 +164,13 @@ does not; and the shape it would have to be wrong about instead — a numbered p
 `2. Pro $30` — was being **destroyed** before this release and now survives. A repair not offered costs a
 convenience; the alternative cost the reader their file.
 
-It **does not reach far enough**: a heading, a horizontal rule and an underlined title also start a block, and a
-formula wrapped onto one of those lines is still joined and still corrupted. Filed, and unchanged from before
-this release.
+It **also refuses lines that only look like block openers**, and this is worth stating precisely because the
+first attempt to describe it was wrong. A heading, a horizontal rule and an underlined title were added to the
+same refusal, which closes a real defect: a heading written directly under an unclosed formula was being pulled
+into it and destroyed. But a rule or an underline only counts as one when its line carries nothing else, so
+`*** and more text` was never a horizontal rule at all — joining it destroyed nothing. Those lines are refused
+anyway, on the same conservative footing as the rest: the repair is not offered where the document might have
+structure. That costs a repair, never a file.
 
 **Also known and not fixed, all measured and filed.** The document check can still merge two ordinary paragraph
 lines that each carry a price, because neither line starts a block and so the new rule does not reach them — that
