@@ -455,6 +455,7 @@ public partial class MainWindowViewModel
         OnPropertyChanged(nameof(DocumentHealthBannerText));
         OnPropertyChanged(nameof(DocumentHealthBannerTooltip));
         OnPropertyChanged(nameof(DocumentHealthDismissLabel));
+        RefreshDocumentHealthReviewTexts();
         OnPropertyChanged(nameof(IsSystemLanguageSelected));
         OnPropertyChanged(nameof(IsEnglishLanguageSelected));
         OnPropertyChanged(nameof(IsRussianLanguageSelected));

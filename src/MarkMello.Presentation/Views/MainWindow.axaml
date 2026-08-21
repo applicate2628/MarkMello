@@ -693,6 +693,19 @@
                    VerticalAlignment="Center" />
       </Border>
 
+      <!-- The delimiter review sheet: a focusable modal over the document, on the same
+           in-tree overlay shape as the dirty prompt below. Neither of the shell's other
+           surfaces can host it. The health banner's notice Popup is Focusable=False
+           because a status message must never take focus, and this surface must take it;
+           the ShellOverlayKind panels are gated on ShowsAppMenuControl, which is
+           !IsEditMode, so that pattern does not exist in edit mode at all. It is seen
+           over the WebView2's airspace because ApplicateWebMarkdownDocumentView parks the
+           native child window while IsWebViewOccludingModalOpen is true, the same single
+           owner this dirty prompt uses.
+           Placed BEFORE the dirty prompt deliberately: if both are ever open, the prompt
+           is the one that must be reachable. -->
+      <views:DocumentHealthReviewSheetView IsVisible="{Binding IsDocumentHealthReviewOpen}" />
+
       <Grid IsVisible="{Binding IsDirtyPromptOpen}"
             Background="#66000000">
         <Border Classes="mm-dialog-card"

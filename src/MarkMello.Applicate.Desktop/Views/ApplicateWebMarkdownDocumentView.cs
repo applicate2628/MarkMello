@@ -860,20 +860,23 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
         AttachDeclaredGeometryListeners();
 
         // The WebView2 child HWND occludes any Avalonia overlay that draws in
-        // its rectangle (Windows airspace). The upstream "Unsaved changes"
-        // modal lives in BodyPanel as a sibling overlay and would otherwise
-        // be partially covered. Hide the HWND while that modal is open so the
-        // dialog renders cleanly. Other upstream popups (settings, app menu)
-        // are intentionally non-overlay top-level windows so they already
-        // sit above the WebView and do not need this treatment.
+        // its rectangle (Windows airspace). The in-tree modals live in BodyPanel
+        // as sibling overlays and would otherwise be partially covered: the
+        // upstream "Unsaved changes" prompt and the delimiter review sheet. Hide
+        // the HWND while either is open so the modal renders cleanly. Which
+        // modals those are is the view model's call, not this view's -- it reads
+        // the one predicate MainWindowViewModel.IsWebViewOccludingModalOpen.
+        // Other upstream popups (settings, app menu) are intentionally
+        // non-overlay top-level windows so they already sit above the WebView and
+        // do not need this treatment.
         _mainWindowViewModel =
             TopLevel.GetTopLevel(this)?.DataContext as MarkMello.Presentation.ViewModels.MainWindowViewModel;
         if (_mainWindowViewModel is not null)
         {
             _mainWindowViewModel.PropertyChanged += OnMainWindowViewModelPropertyChanged;
 
-            // SyncWebViewAirspaceVisibility tracks _hiddenForPrompt internally
-            // and only writes IsVisible on prompt-state transitions, so it is
+            // SyncWebViewAirspaceVisibility tracks _hiddenForModal internally
+            // and only writes IsVisible on modal-state transitions, so it is
             // safe to call here even though OnAttachedToVisualTree fires
             // asynchronously (during Measure / ContentPresenter template
             // application, after any BeginIntentionalReparent using-block has
@@ -924,14 +927,15 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
         object? sender,
         System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(MarkMello.Presentation.ViewModels.MainWindowViewModel.IsDirtyPromptOpen))
+        if (e.PropertyName
+            == nameof(MarkMello.Presentation.ViewModels.MainWindowViewModel.IsWebViewOccludingModalOpen))
         {
             SyncWebViewAirspaceVisibility();
         }
     }
 
-    // Tracks whether THIS method previously hid _webView for the dirty-prompt
-    // modal — enables coexistence with the shared-host anti-airspace-leak path
+    // Tracks whether THIS method previously hid _webView for an in-tree modal —
+    // enables coexistence with the shared-host anti-airspace-leak path
     // (which also writes _webView.IsVisible=false before intentional reparents).
     // Without this tracker, SyncWebViewAirspaceVisibility would unconditionally
     // restore IsVisible=true on every OnAttachedToVisualTree firing — and
@@ -939,26 +943,33 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
     // AFTER any BeginIntentionalReparent using-block has already disposed —
     // so the host's pre-reparent hide would be silently undone, leaving the
     // HWND visible at OLD bounds for the layout-pass gap on every reparent.
-    private bool _hiddenForPrompt;
+    private bool _hiddenForModal;
 
+    /// <summary>
+    /// The SINGLE owner of "park the native child window so an in-tree modal can be
+    /// seen". Which modals qualify is decided once, in
+    /// <c>MainWindowViewModel.IsWebViewOccludingModalOpen</c>; a second tracker beside
+    /// this one, keyed to a second modal, would be a second half-owner of one airspace
+    /// rule — the failure the notice-popup owner's own remarks already name.
+    /// </summary>
     private void SyncWebViewAirspaceVisibility()
     {
-        var shouldHideForPrompt = _mainWindowViewModel?.IsDirtyPromptOpen == true;
-        if (shouldHideForPrompt && !_hiddenForPrompt)
+        var shouldHideForModal = _mainWindowViewModel?.IsWebViewOccludingModalOpen == true;
+        if (shouldHideForModal && !_hiddenForModal)
         {
-            // Prompt just opened (or first attach while open) — hide HWND
+            // A modal just opened (or first attach while one is open) — hide HWND
             // so the Avalonia overlay isn't occluded by Win32 airspace.
-            _hiddenForPrompt = true;
+            _hiddenForModal = true;
             _webView.IsVisible = false;
         }
-        else if (!shouldHideForPrompt && _hiddenForPrompt)
+        else if (!shouldHideForModal && _hiddenForModal)
         {
-            // Prompt just closed — restore the visibility WE took away.
-            _hiddenForPrompt = false;
+            // The last modal just closed — restore the visibility WE took away.
+            _hiddenForModal = false;
             _webView.IsVisible = true;
         }
         // else: no transition we own. Critical: do NOT write _webView.IsVisible
-        // here when the prompt is closed and we never hid it — that would
+        // here when no modal is open and we never hid it — that would
         // override the shared-host's anti-airspace-leak hide set just before
         // an intentional reparent.
     }

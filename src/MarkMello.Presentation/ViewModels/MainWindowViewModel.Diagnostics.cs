@@ -31,6 +31,7 @@ public partial class MainWindowViewModel
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsDocumentHealthBannerVisible))]
+    [NotifyCanExecuteChangedFor(nameof(OpenDocumentHealthReviewCommand))]
     private bool _isDocumentHealthDismissed;
 
     public bool HasDocumentMathDefects => _reportableDefectCount > 0;
@@ -60,6 +61,10 @@ public partial class MainWindowViewModel
             ? 0
             : CountReportableDefects(MarkdownMathHealthAnalyzer.Analyze(text));
         IsDocumentHealthDismissed = false;
+        // Single per-document reset point, so the review sheet's pin cannot outlive the
+        // document it was taken from. A sheet left open across a document change would be
+        // offering a change to text that is no longer on screen.
+        CloseDocumentHealthReviewCore();
         RaiseDocumentHealthBindings();
     }
 
@@ -114,6 +119,9 @@ public partial class MainWindowViewModel
         OnPropertyChanged(nameof(HasDocumentMathDefects));
         OnPropertyChanged(nameof(DocumentMathDefectCount));
         OnPropertyChanged(nameof(IsDocumentHealthBannerVisible));
+        // The banner is the review sheet's only entry point, so its visibility is half of
+        // that command's CanExecute.
+        OpenDocumentHealthReviewCommand.NotifyCanExecuteChanged();
     }
 
     [RelayCommand]

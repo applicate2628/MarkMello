@@ -265,6 +265,37 @@ public sealed class LocalizationService : ObservableObject, ILocalizationService
         ["DocumentHealthBannerTooltip"] =
             @"MarkMello renders display math written as $$ … $$. Formulas written with \[ … \] appear as plain text instead. Replacing the delimiters in the source will render them.",
         ["DocumentHealthDismiss"] = "Dismiss",
+        // Delimiter review sheet. Same vocabulary as the banner above and the same
+        // count-free rule: the noun is "display formula", never "defect"; the verb is
+        // "replace", taken from the banner tooltip's own final clause; and the literal
+        // delimiters survive translation untranslated. EXACTLY ONE string here takes a
+        // count -- the elided-body line -- which is why it is the only one carrying the
+        // three Russian forms below. Every other number reaches the reader as a numeral
+        // OUTSIDE a sentence, e.g. "Replace (12)", where neither language asks for
+        // grammatical agreement.
+        ["DocumentHealthReview"] = "Review changes…",
+        ["DocumentHealthReviewTitle"] = @"Display formulas written \[ … \]",
+        ["DocumentHealthReviewLede"] =
+            "Replacing the delimiters lets MarkMello render them. The formula itself is not changed.",
+        ["DocumentHealthReviewRowLine"] = "Line",
+        ["DocumentHealthReviewRowAction"] =
+            "Replace the delimiters around this formula. The formula itself is not changed.",
+        ["DocumentHealthReviewUnchanged"] = "unchanged",
+        ["DocumentHealthReviewMoreLinesOne"] = "+ {0} more line, unchanged",
+        ["DocumentHealthReviewMoreLinesFew"] = "+ {0} more lines, unchanged",
+        ["DocumentHealthReviewMoreLinesMany"] = "+ {0} more lines, unchanged",
+        ["DocumentHealthReviewResidue"] = "The formulas you unchecked will be left as they are.",
+        ["DocumentHealthReviewApply"] = "Replace",
+        ["DocumentHealthReviewApplyNoneSelected"] = "Replace — no formulas selected.",
+        ["DocumentHealthReviewCancel"] = "Cancel",
+        ["DocumentHealthReviewClose"] = "Close",
+        ["DocumentHealthReviewStale"] =
+            "This document changed while these formulas were open for review. Nothing was changed.",
+        ["DocumentHealthReviewRecheck"] = "Re-check",
+        ["DocumentHealthReviewEmpty"] = "No formulas need changing.",
+        ["DocumentHealthReviewNoSaveEdit"] = "Nothing is saved to disk. Ctrl+Z undoes this.",
+        ["DocumentHealthReviewNoSaveReading"] =
+            "Nothing is saved to disk. Close the document and choose Discard to undo it.",
         ["ErrorFileNotFoundTitle"] = "Couldn't find that file",
         ["ErrorAccessDeniedTitle"] = "Access denied",
         ["ErrorReadFailureTitle"] = "Couldn't read the file",
@@ -539,6 +570,35 @@ public sealed class LocalizationService : ObservableObject, ILocalizationService
         ["DocumentHealthBannerTooltip"] =
             @"MarkMello отображает формулы, записанные как $$ … $$. Формулы с \[ … \] показываются обычным текстом. Замените разделители в исходном файле — и они отобразятся.",
         ["DocumentHealthDismiss"] = "Скрыть",
+        // Follows the English entries' rule. The one counted string is the elided-body
+        // line, and it carries the three forms «1 строка» / «2 строки» / «5 строк» that a
+        // single "{0}"-substitution string cannot express; LocalizedPluralForm picks
+        // between them. The Discard label below quotes the shipped DirtyPromptDiscard
+        // button word for word, because naming a control the reader cannot find is worse
+        // than naming none.
+        ["DocumentHealthReview"] = "Посмотреть замены…",
+        ["DocumentHealthReviewTitle"] = @"Формулы, записанные как \[ … \]",
+        ["DocumentHealthReviewLede"] =
+            "Замена разделителей позволит MarkMello их отобразить. Сама формула не меняется.",
+        ["DocumentHealthReviewRowLine"] = "Строка",
+        ["DocumentHealthReviewRowAction"] =
+            "Заменить разделители вокруг этой формулы. Сама формула не меняется.",
+        ["DocumentHealthReviewUnchanged"] = "без изменений",
+        ["DocumentHealthReviewMoreLinesOne"] = "+ ещё {0} строка, без изменений",
+        ["DocumentHealthReviewMoreLinesFew"] = "+ ещё {0} строки, без изменений",
+        ["DocumentHealthReviewMoreLinesMany"] = "+ ещё {0} строк, без изменений",
+        ["DocumentHealthReviewResidue"] = "Формулы, с которых вы сняли отметку, останутся как есть.",
+        ["DocumentHealthReviewApply"] = "Заменить",
+        ["DocumentHealthReviewApplyNoneSelected"] = "Заменить — ни одна формула не отмечена.",
+        ["DocumentHealthReviewCancel"] = "Отмена",
+        ["DocumentHealthReviewClose"] = "Закрыть",
+        ["DocumentHealthReviewStale"] =
+            "Документ изменился, пока эти формулы были открыты для просмотра. Ничего не заменено.",
+        ["DocumentHealthReviewRecheck"] = "Проверить заново",
+        ["DocumentHealthReviewEmpty"] = "Менять нечего.",
+        ["DocumentHealthReviewNoSaveEdit"] = "На диск ничего не сохраняется. Ctrl+Z отменит замену.",
+        ["DocumentHealthReviewNoSaveReading"] =
+            "На диск ничего не сохраняется. Закройте документ и выберите «Не сохранять», чтобы отменить.",
         ["ErrorFileNotFoundTitle"] = "Не удалось найти файл",
         ["ErrorAccessDeniedTitle"] = "Доступ запрещён",
         ["ErrorReadFailureTitle"] = "Не удалось прочитать файл",

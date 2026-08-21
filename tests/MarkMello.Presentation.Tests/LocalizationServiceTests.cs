@@ -84,6 +84,68 @@ public sealed class LocalizationServiceTests
         }
     }
 
+    /// <summary>
+    /// The review sheet inherits the banner's count-free rule, and this is where that rule
+    /// can be caught at authoring time rather than by a reader seeing «5 формула».
+    /// <para>
+    /// EXACTLY ONE key on this surface may take a <c>{0}</c>: the elided-body line, whose
+    /// count is unavoidable because it says how much of the block is not shown. Every other
+    /// number reaches the reader as a numeral appended OUTSIDE a localized string, e.g.
+    /// "Replace (12)" / «Заменить (12)», where neither language asks for agreement. The
+    /// counted key therefore carries three Russian forms; shipping it as one key would
+    /// re-open the agreement problem the previous increment closed by removing the count
+    /// from the banner entirely.
+    /// </para>
+    /// </summary>
+    [Fact]
+    public void NoReviewSheetStringTakesACountExceptTheElidedBodyLine()
+    {
+        var english = GetDictionary("English");
+        var russian = GetDictionary("Russian");
+
+        string[] countedKeys =
+        [
+            "DocumentHealthReviewMoreLinesOne",
+            "DocumentHealthReviewMoreLinesFew",
+            "DocumentHealthReviewMoreLinesMany",
+        ];
+
+        foreach (var dictionary in new[] { english, russian })
+        {
+            foreach (var key in countedKeys)
+            {
+                Assert.Contains(key, dictionary.Keys);
+                Assert.Contains("{0}", dictionary[key], StringComparison.Ordinal);
+            }
+
+            foreach (var entry in dictionary)
+            {
+                if (!entry.Key.StartsWith("DocumentHealthReview", StringComparison.Ordinal)
+                    || countedKeys.Contains(entry.Key))
+                {
+                    continue;
+                }
+
+                Assert.DoesNotContain("{0}", entry.Value, StringComparison.Ordinal);
+            }
+        }
+
+        // The three Russian forms must actually differ, or they are one key wearing three
+        // names and the selector below them is decorative.
+        var forms = countedKeys.Select(key => russian[key]).ToArray();
+        Assert.Equal(3, forms.Distinct(StringComparer.Ordinal).Count());
+
+        // The residue sentence is count-free BY DESIGN, not by accident: it is the one
+        // place a count would have to sit inside a sentence, and the reader can already
+        // see which boxes they unchecked.
+        foreach (var dictionary in new[] { english, russian })
+        {
+            Assert.DoesNotContain("{0}", dictionary["DocumentHealthReviewResidue"], StringComparison.Ordinal);
+            // The literal delimiters are the useful token and must survive translation.
+            Assert.Contains(@"\[", dictionary["DocumentHealthReviewTitle"], StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public void SetLanguageRaisesIndexerNotificationsForActiveBindings()
     {

@@ -212,6 +212,7 @@ public partial class MainWindowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsAppUpdatesOpen))]
     [NotifyPropertyChangedFor(nameof(IsAppOverlayOpen))]
     [NotifyPropertyChangedFor(nameof(HasOpenOverlay))]
+    [NotifyCanExecuteChangedFor(nameof(OpenDocumentHealthReviewCommand))]
     private ShellOverlayKind _shellOverlay = ShellOverlayKind.None;
 
     [ObservableProperty]
@@ -258,6 +259,8 @@ public partial class MainWindowViewModel : ObservableObject
     private EditorSessionViewModel? _editorSession;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsWebViewOccludingModalOpen))]
+    [NotifyCanExecuteChangedFor(nameof(OpenDocumentHealthReviewCommand))]
     private bool _isDirtyPromptOpen;
 
     [ObservableProperty]
@@ -1846,6 +1849,10 @@ public partial class MainWindowViewModel : ObservableObject
         // still change chrome around the TOC; refresh the composite predicate
         // so bindings stay in sync.
         OnPropertyChanged(nameof(IsTocVisible));
+        // The review sheet's recovery sentence names Ctrl+Z in edit mode and closing
+        // without saving in reading mode. Both are true only of their own mode, so the
+        // sentence has to follow a mode change rather than keep the claim it opened with.
+        OnPropertyChanged(nameof(DocumentHealthReviewNoSaveLabel));
         UpdateCommandStates();
     }
 
@@ -1859,6 +1866,12 @@ public partial class MainWindowViewModel : ObservableObject
 
     partial void OnEditorSessionChanged(EditorSessionViewModel? value)
     {
+        // A different session owns the buffer now, so any open review sheet's pin
+        // describes a document it is no longer looking at. Harmless when nothing is open,
+        // which is the case while OpenDocumentHealthReview materializes the session it is
+        // about to pin.
+        NoteDocumentHealthReviewSessionReplaced();
+
         if (value is not null)
         {
             value.PropertyChanged += OnEditorSessionPropertyChanged;
@@ -2810,6 +2823,14 @@ public partial class MainWindowViewModel : ObservableObject
         if (e.PropertyName == nameof(EditorSessionViewModel.CurrentPath))
         {
             _currentPath = EditorSession.CurrentPath;
+        }
+
+        if (e.PropertyName == nameof(EditorSessionViewModel.SourceText))
+        {
+            // The delimiter review sheet pins this buffer, so a move away from the pin
+            // must reach it — through THIS subscription, the one that already exists, not
+            // a second one with its own lifetime to get wrong.
+            NoteDocumentHealthReviewBufferMoved();
         }
 
         if (e.PropertyName is nameof(EditorSessionViewModel.SourceText)

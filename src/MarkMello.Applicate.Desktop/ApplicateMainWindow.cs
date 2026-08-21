@@ -135,6 +135,7 @@ public sealed class ApplicateMainWindow : MainWindow
         InstallEditModeHotkeyRepeatGate(viewModel);
         InstallTabHotkeys();
         InstallDocumentHealthBannerEscape(viewModel);
+        InstallDocumentHealthReviewEnter(viewModel);
         Opened += (_, _) => Title = $"{Title} [Applicate overlay]";
         Opened += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(
             InstallStatusHintAboveWebView,
@@ -323,11 +324,14 @@ public sealed class ApplicateMainWindow : MainWindow
     /// attached inside it would never fire.
     /// <para>
     /// It YIELDS to every higher-priority <c>Escape</c> consumer rather than racing
-    /// them, in the order a reader would expect: a modal dirty prompt, then an open
-    /// overlay panel (settings / app menu / export / recent / about / updates), then
-    /// edit mode — where <c>Escape</c> belongs to the editor. Bubble-routed with
-    /// <c>handledEventsToo: false</c>, so a focused descendant that already consumed
-    /// the key (a selection in the native document view, a text box) keeps it.
+    /// them, in the order a reader would expect: a modal dirty prompt, then the banner's
+    /// own review sheet, then an open overlay panel (settings / app menu / export /
+    /// recent / about / updates), then edit mode — where <c>Escape</c> belongs to the
+    /// editor. Bubble-routed with <c>handledEventsToo: false</c>, so a focused descendant
+    /// that already consumed the key (a selection in the native document view, a text
+    /// box) keeps it — which is how the review sheet, whose focus trap makes it that
+    /// descendant, gets the key first and cancels itself instead of dismissing the
+    /// banner underneath.
     /// </para>
     /// <para>
     /// Known limitation, stated rather than hidden: keystrokes delivered to the
@@ -345,6 +349,7 @@ public sealed class ApplicateMainWindow : MainWindow
                 if (e.Key != Key.Escape
                     || !viewModel.IsDocumentHealthBannerVisible
                     || viewModel.IsDirtyPromptOpen
+                    || viewModel.IsDocumentHealthReviewOpen
                     || viewModel.HasOpenOverlay
                     || viewModel.IsEditMode)
                 {
@@ -354,6 +359,47 @@ public sealed class ApplicateMainWindow : MainWindow
                 if (viewModel.DismissDocumentHealthBannerCommand.CanExecute(null))
                 {
                     viewModel.DismissDocumentHealthBannerCommand.Execute(null);
+                    e.Handled = true;
+                }
+            },
+            RoutingStrategies.Bubble,
+            handledEventsToo: false);
+    }
+
+    /// <summary>
+    /// Window-level <c>Enter</c> opens the review sheet while the banner is visible.
+    ///
+    /// <para>Installed here rather than on the banner's own button for the same reason
+    /// its <c>Escape</c> is: the banner lives in a non-focusable Popup, so its buttons
+    /// are not in the window's tab order and a keyboard user has no path to them at all.
+    /// Adding a second button behind that gap without a keyboard path would be a NEW
+    /// WCAG 2.1.1 failure introduced here, not an inherited one.</para>
+    ///
+    /// <para>The guard clauses mirror the dismiss handler's clause for clause, and the
+    /// pair then reads as what it is: <c>Enter</c> acts on the notice, <c>Escape</c>
+    /// dismisses it. <c>IsEditMode</c> is excluded because there <c>Enter</c> is typing;
+    /// edit-mode entry to the sheet is pointer-only, which is a real residual rather than
+    /// something this handler papers over.</para>
+    /// </summary>
+    private void InstallDocumentHealthReviewEnter(MainWindowViewModel viewModel)
+    {
+        AddHandler(
+            KeyDownEvent,
+            (_, e) =>
+            {
+                if (e.Key != Key.Enter
+                    || !viewModel.IsDocumentHealthBannerVisible
+                    || viewModel.IsDirtyPromptOpen
+                    || viewModel.IsDocumentHealthReviewOpen
+                    || viewModel.HasOpenOverlay
+                    || viewModel.IsEditMode)
+                {
+                    return;
+                }
+
+                if (viewModel.OpenDocumentHealthReviewCommand.CanExecute(null))
+                {
+                    viewModel.OpenDocumentHealthReviewCommand.Execute(null);
                     e.Handled = true;
                 }
             },
@@ -1319,11 +1365,32 @@ public sealed class ApplicateMainWindow : MainWindow
             Avalonia.Automation.AutomationProperties.NameProperty,
             B(nameof(MainWindowViewModel.DocumentHealthDismissLabel)));
 
+        // The banner's second and last action: open the review sheet. The banner itself
+        // still writes nothing — this button opens a surface where the reader decides,
+        // which is the whole difference from the "Fix & save" button a1a1f29 removed.
+        var reviewButton = new Button
+        {
+            Classes = { "ghost" },
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0),
+            FontSize = 12,
+        };
+        reviewButton.Bind(
+            ContentControl.ContentProperty,
+            B(nameof(MainWindowViewModel.DocumentHealthReviewLabel)));
+        reviewButton.Bind(
+            Button.CommandProperty,
+            B(nameof(MainWindowViewModel.OpenDocumentHealthReviewCommand)));
+        reviewButton.Bind(
+            Avalonia.Automation.AutomationProperties.NameProperty,
+            B(nameof(MainWindowViewModel.DocumentHealthReviewLabel)));
+
         var summaryRight = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        summaryRight.Children.Add(reviewButton);
         summaryRight.Children.Add(dismissButton);
         DockPanel.SetDock(warnIcon, Dock.Left);
         DockPanel.SetDock(summaryRight, Dock.Right);

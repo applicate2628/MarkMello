@@ -3,6 +3,7 @@ using System.Threading;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using AvaloniaEdit;
+using MarkMello.Applicate.Tests.Fakes;
 using MarkMello.Application.Abstractions;
 using MarkMello.Application.UseCases;
 using MarkMello.Domain;
@@ -25,6 +26,11 @@ namespace MarkMello.Applicate.Tests;
 /// <para>
 /// Both directions are pinned here because the fix for the first is exactly the
 /// change that can over-reach into the second.
+/// </para>
+/// <para>
+/// The last test in the file drives the first direction through its real producer —
+/// the delimiter review sheet's own commands — rather than by assigning the session
+/// directly, so the CALLER is pinned to the contract and not only the contract itself.
 /// </para>
 /// </summary>
 public sealed class EditWorkspaceExternalWriteUndoTests
@@ -153,6 +159,72 @@ public sealed class EditWorkspaceExternalWriteUndoTests
                 Assert.Equal("alpha", editor.Document.Text);
                 Assert.False(session.IsDirty);
                 Assert.False(editor.CanUndo);
+            }
+            finally
+            {
+                window.Close();
+            }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// The delimiter review sheet driven end to end against the real source editor.
+    ///
+    /// <para>The three tests above pin the contract by writing to a session directly. This
+    /// one pins that the SHEET actually uses that contract: it goes through
+    /// <c>MainWindowViewModel</c>'s own open and apply commands, so a future change that
+    /// routed the write through <c>ApplyLoadedDocument</c> — the call that bumps
+    /// <c>DocumentGeneration</c> and takes the whole-<c>TextDocument</c> branch — turns
+    /// this red while every view-model-level test kept passing.</para>
+    /// </summary>
+    [Fact]
+    public async Task ReviewSheetApplyLeavesOneUndoOnTopOfTheReadersOwnTyping()
+    {
+        var headless = HeadlessUnitTestSession.GetOrStartForAssembly(Assembly.GetExecutingAssembly());
+        await headless.Dispatch(() =>
+        {
+            const string fixture = "# Title\n\n\\[\nE = mc^2\n\\]\n\nEnd.\n";
+
+            var viewModel = MinimalMainWindowViewModelFactory.Create();
+            viewModel.Document = new MarkdownSource("undo.md", "undo.md", fixture);
+            viewModel.AnalyzeCurrentDocumentHealth();
+            viewModel.IsEditMode = true;
+
+            // Opening once materializes the lazy buffer owner; the sheet is then dismissed
+            // so the reader's typing below is not a buffer move under an open pin.
+            viewModel.OpenDocumentHealthReviewCommand.Execute(null);
+            viewModel.CancelDocumentHealthReviewCommand.Execute(null);
+            var session = viewModel.EditorSession!;
+
+            var workspace = new EditWorkspaceView();
+            var window = new Window { Content = workspace };
+            window.Show();
+            workspace.DataContext = session;
+            var editor = Assert.IsType<TextEditor>(workspace.FindControl<TextEditor>("EditorTextEditor"));
+
+            try
+            {
+                editor.Document.Insert(editor.Document.TextLength, "typed by user\n");
+                var beforeApply = session.SourceText;
+                Assert.True(editor.CanUndo);
+
+                viewModel.OpenDocumentHealthReviewCommand.Execute(null);
+                Assert.Equal(DocumentHealthReviewState.Reviewing, viewModel.DocumentHealthReviewState);
+                viewModel.ApplyDocumentHealthReviewCommand.Execute(null);
+
+                Assert.Contains("$$\nE = mc^2\n$$", editor.Document.Text, StringComparison.Ordinal);
+                Assert.Equal(session.SourceText, editor.Document.Text);
+
+                // ONE Ctrl+Z takes the whole replacement back...
+                Assert.True(editor.CanUndo);
+                editor.Undo();
+                Assert.Equal(beforeApply, editor.Document.Text);
+                Assert.Equal(beforeApply, session.SourceText);
+
+                // ...and the reader's OWN earlier keystrokes are still reachable underneath,
+                // which is the property the whole-document swap would have destroyed.
+                editor.Undo();
+                Assert.Equal(fixture, editor.Document.Text);
             }
             finally
             {
