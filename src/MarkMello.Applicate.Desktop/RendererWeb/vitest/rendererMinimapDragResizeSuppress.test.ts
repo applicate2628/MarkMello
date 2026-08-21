@@ -482,8 +482,10 @@ describe("renderer minimap panning suppression on the layout edge", () => {
     fireLayoutEdge();
     flushQueuedRafs();
 
-    // reconcileMinimapWithDocumentHeight is the ONLY invalidation edge
-    // minimapDocumentHeight has, and the release flush cannot supply one: it passes a
+    // This layout edge is the only refresh minimapDocumentHeight can get inside a
+    // panning gesture — the sink's other caller, the warm-up's terminal frame, only
+    // fires when a warm-up run terminates — and the release flush cannot supply one:
+    // it passes a
     // layoutState, which takes the non-invalidating branch of
     // queueMinimapViewportUpdate. So if the recovery door were
     // folded into the suppression, the cache cleared here would never be cleared at all

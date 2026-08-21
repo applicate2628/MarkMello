@@ -3,10 +3,10 @@
 //
 // WHAT THIS FILE PROVES, AND WHY IT IS SHAPED THIS WAY
 // The hook's whole purpose is to reach renderer.ts's document-lifecycle owner from test
-// files that never send `clear-document` themselves — 14 of the 21 renderer-importing
-// files. So this file is deliberately shaped like one of those 14: it arms deferred work
-// and NEVER sends `clear-document`. If the deferred work is cancelled anyway, the only
-// thing that can have cancelled it is the global hook.
+// files that never send `clear-document` themselves. So this file is deliberately shaped
+// like one of those files: it arms deferred work and NEVER sends `clear-document`. If the
+// deferred work is cancelled anyway, the only thing that can have cancelled it is the
+// global hook.
 //
 // WHY THERE IS NO TIMING DEPENDENCE
 // The scheduler installed below is fully synthetic: it hands out handles and records them

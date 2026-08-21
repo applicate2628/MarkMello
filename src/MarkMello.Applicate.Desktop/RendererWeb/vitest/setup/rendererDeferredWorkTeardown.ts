@@ -18,22 +18,27 @@
 //
 // WHY A GLOBAL HOOK RATHER THAN MORE PER-FILE CLEANUP
 // `c29f545` closed the recorded recurrence by completing the cancellation set inside the
-// single owner, `resetModuleGlobalsForLoadDocument` (renderer.ts:4731), which is reached
+// single owner, `resetModuleGlobalsForLoadDocument` in renderer.ts, which is reached
 // via `clear-document` / `load-document`. That fix is correct but only reaches files that
-// actually send one of those messages: 7 of the 21 test files that import renderer.ts do,
-// so the other 14 still reach Vitest teardown with work potentially armed.
+// actually send one of those messages, and a file that imports renderer.ts is under no
+// obligation to send either — so the ones that never do still reach Vitest teardown with
+// work potentially armed. (Measured at HEAD on 2026-08-21: 34 test files import
+// renderer.ts and 9 of them send neither message. Deliberately a dated snapshot rather
+// than an anchor — this count moves with every test file added, and the figures that
+// stood here before were stale by roughly 3x.)
 //
 // WHY THIS INTRODUCES NO SECOND CANCELLATION PATH
 // This hook does not re-implement cancellation and does not reach into module state. It
 // dispatches `clear-document` through `window.__mmRendererLoad` — the test-only seam
-// renderer.ts installs at renderer.ts:6039, which forwards to the same `handleHostMessage`
-// dispatcher the WebView uses. The owner stays the single owner; this only guarantees it
-// is reached. Production behaviour is unchanged: nothing here is imported by the bundle.
+// renderer.ts installs at module-init bottom, which forwards to the same
+// `handleHostMessage` dispatcher the WebView uses. The owner stays the single owner;
+// this only guarantees it is reached. Production behaviour is unchanged: nothing here
+// is imported by the bundle.
 //
 // SCOPE
 // The lookup is deliberately a property probe, not an import. If a test file never imported
-// renderer.ts, `__mmRendererLoad` is absent and this hook is a no-op — so the 22 test files
-// that do not touch the renderer keep exactly the module graph and environment they had.
+// renderer.ts, `__mmRendererLoad` is absent and this hook is a no-op — so every test file
+// that does not touch the renderer keeps exactly the module graph and environment it had.
 //
 // NO TIMERS. This hook only cancels scheduled work; it never schedules any.
 import { afterEach } from "vitest";

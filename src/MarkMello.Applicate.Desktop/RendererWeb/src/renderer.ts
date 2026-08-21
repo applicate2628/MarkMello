@@ -1646,13 +1646,13 @@ function warmupSlice(): void {
       //
       // This edge is ALSO reached on disarm (the !warmupAllowed return above), and
       // warmupSlice does not run at all until warmupAllowed is raised
-      // (ensureDocumentWarmup, :1523-1527) — so it is a best-effort SECOND edge, never
-      // a replacement for the layout owner. Both are harmless: the sink re-derives
+      // (ensureDocumentWarmup) — so it is a best-effort SECOND edge, never a
+      // replacement for the layout owner. Both are harmless: the sink re-derives
       // from live state and self-gates, so a spurious call does nothing.
       //
       // What it buys is the case the layout owner structurally cannot serve: a height
-      // change swallowed by the widthHandleDragging gate at :6721, after which nothing
-      // re-asks until the next unrelated resize.
+      // change swallowed by the widthHandleDragging gate that opens the .mm-document
+      // ResizeObserver, after which nothing re-asks until the next unrelated resize.
       reconcileMinimapWithDocumentHeight();
     }
   }
@@ -3410,10 +3410,9 @@ function getDocumentScrollMetrics(): { documentHeight: number; viewportHeight: n
 }
 
 // The warm-up's own pending predicate, spelled exactly as its two producers spell
-// it — waitForDocumentWarmup (:1512) and warmupSlice (:1583-1585). One spelling per
-// producer, so the producer cannot change its marker and leave this derivation
-// silently reading a class nobody sets. Pinned by
-// vitest/minimapReadinessInventory.test.ts.
+// it — waitForDocumentWarmup and warmupSlice. One spelling per producer, so the
+// producer cannot change its marker and leave this derivation silently reading a
+// class nobody sets. Pinned by vitest/minimapReadinessInventory.test.ts.
 const UNREALIZED_BLOCK_SELECTOR = "body > main.mm-document > *:not(.mm-warmed)";
 const DOCUMENT_ROOT_SELECTOR = "body > main.mm-document";
 
@@ -3461,7 +3460,7 @@ function isDocumentExtentUnrealized(): boolean {
 //
 // `!minimapSourceReady` first, and not only because it is the cheaper test: it is
 // the condition under which a wrong "no" is TERMINAL (it latches the flag that
-// shouldShowMinimap :3879 reads as a permanent no). With a clone already built the
+// shouldShowMinimap reads as a permanent no). With a clone already built the
 // refusal is recoverable by the live predicate on the next visibility update, so
 // there is nothing to defer and behaviour stays byte-identical to today.
 function isMinimapRefusalProvisional(): boolean {
@@ -3662,19 +3661,26 @@ function refreshMinimapContent(phase: "A" | "B" = "A"): void {
     // and answering anything else would be answering from the estimate. What it must
     // not do is RECORD that answer as a measurement:
     //
-    //   minimapSourceReady  is the latch shouldShowMinimap (:3879) treats as a
+    //   minimapSourceReady  is the latch shouldShowMinimap treats as a
     //                       permanent no, which is how a one-frame race became
     //                       forever. Not written here; on this path it is already
     //                       false (isMinimapRefusalProvisional requires it), so the
     //                       skip is the contract, and the assignment was the fiction.
-    //   minimapDocumentHeight is what reaches the document-cache snapshot (:514) and
-    //                       feeds isPolicyHeavyMinimapDocument (:3001). Keeping the
-    //                       placeholder total out of it is what makes this contract
-    //                       subsume the cached-height record by DELETION rather than
-    //                       by a second mechanism.
+    //   minimapDocumentHeight is what reaches the document-cache snapshot (the
+    //                       extractMinimapSnapshot call in
+    //                       preserveCurrentProcessedDocument) and feeds
+    //                       isPolicyHeavyMinimapDocument. Keeping the placeholder
+    //                       total out of it is all this contract does to that
+    //                       value, and it does NOT subsume the cached-height
+    //                       record: that record's defect is the BUILD-TIME write
+    //                       below in refreshMinimapContent, which this skip never
+    //                       reaches. What closed the record's named gap is a
+    //                       SECOND mechanism — reconcileMinimapWithDocumentHeight's
+    //                       value half — and the record stays open on its
+    //                       width-drag residual, where no edge fires at all.
     //
     // The content clear is NOT skipped. resetModuleGlobalsForLoadDocument
-    // (:5427-5430) sets minimapSourceReady=false without touching minimapContent, so
+    // sets minimapSourceReady=false without touching minimapContent, so
     // after a document swap the mount still holds the PREVIOUS document's clone —
     // "defer leaves the content empty anyway" is false, and skipping the clear would
     // strand a foreign tree behind the hidden root.
@@ -3737,25 +3743,27 @@ function ensureDetailedMinimapContentForVisiblePath(phase: "A" | "B" = "A"): voi
 // THE SINK for "the document height may have moved". One owner, reached from the two
 // deterministic edges that can make it necessary — no timer, no poll, no third path:
 //
-//   * the layout owner — the ResizeObserver on main.mm-document (:6720), which is
+//   * the layout owner — the ResizeObserver on main.mm-document, which is
 //     total over producers by construction: main.mm-document is the ONLY in-flow
 //     child of <body> (every other body child is out of flow, six append sites
 //     inventoried in vitest/minimapReadinessInventory.test.ts), so no producer can
-//     move root.scrollHeight without resizing it. Called BELOW the widthHandleDragging
-//     gate at :6721, so the drag path this observer deliberately keeps free of
-//     synchronous .mm-document geometry reads (see the comment at :6712-6714) gains
-//     exactly nothing;
-//   * the warm-up's own terminal frame (:1617), the frame after the last block was
-//     realized. That edge is a producer completing, not a clock.
+//     move root.scrollHeight without resizing it. Called BELOW that observer's
+//     widthHandleDragging gate, so the drag path it deliberately keeps free of
+//     synchronous .mm-document geometry reads gains exactly nothing;
+//   * the warm-up's own terminal frame — the reconcile call in warmupSlice's
+//     finally, on the frame after the last block was realized. That edge is a
+//     producer completing, not a clock.
 //
 // DECISION HALF (nothing built yet): re-ask through the existing self-gating owner.
-// Byte-identical to the bare call this replaced at :6739.
+// Byte-identical to the bare ensureDetailedMinimapContentForVisiblePath call this
+// replaced in that ResizeObserver.
 //
 // VALUE HALF (a clone exists): minimapDocumentHeight is a measurement taken at build
-// time and has had no invalidation edge at all — the code names that gap itself at
-// :1021-1023. Refresh it only when the live range actually moved, in the same idiom
-// phase B already uses at :1024-1026. No clone rebuild, no replaceChildren, no DOM
-// walk.
+// time and had no invalidation edge at all before this sink — the code names that
+// gap itself in renderMath's phase B refresh callback ("a lazy mermaid render is a
+// second producer that still has no invalidation of its own"). Refresh it only when
+// the live range actually moved, in the same idiom phase B already uses immediately
+// below that note. No clone rebuild, no replaceChildren, no DOM walk.
 function reconcileMinimapWithDocumentHeight(): void {
   if (!minimapSourceReady) {
     ensureDetailedMinimapContentForVisiblePath();
@@ -3829,7 +3837,7 @@ function postCachedMinimapState(state: PostedMinimapState): void {
 // WHY `!deferred` AND NOT BARE `!allowed`. The refusal has to be FINAL, not taken against
 // the contain-intrinsic-size estimate. On this path the estimate is guaranteed:
 // preserveCurrentProcessedDocument strips `mm-warmed` off every cached node before storing
-// it (:526) and UNREALIZED_BLOCK_SELECTOR (:3375) matches any top-level child without that
+// it, and UNREALIZED_BLOCK_SELECTOR matches any top-level child without that
 // class, so isDocumentExtentUnrealized is true for every restore, and minimapSourceReady is
 // false (resetModuleGlobalsForLoadDocument runs first, from loadDocument.ts:84).
 // isMinimapRefusalProvisional therefore holds, and BOTH height refusals — not-scrollable
@@ -7206,7 +7214,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // door never had: with a live minimap it refreshes the cached
       // minimapDocumentHeight instead of returning, and it does so BEFORE
       // scheduleResizeReactions() below, whose rAF calls
-      // updateWidthHandlePositionForCurrentLayout (:3004-3011) — the one cached-height
+      // updateWidthHandlePositionForCurrentLayout — the one cached-height
       // consumer with no live fallback. Same tick, no added read at that consumer.
       //
       // DELIBERATELY OUTSIDE the minimap-panning suppression the three sinks below
@@ -7219,8 +7227,14 @@ document.addEventListener("DOMContentLoaded", () => {
       //     `!minimapSourceReady` gate, and shouldShowMinimap lists that same flag
       //     among its preconditions, so the minimap a pointer can grab is by
       //     construction on the cheap branch;
-      //   * suppressing it would REGRESS. This is the only invalidation edge
-      //     minimapDocumentHeight has, and a dropped tick is not replayed: the
+      //   * suppressing it would REGRESS. minimapDocumentHeight has one OTHER
+      //     refresh edge — the warm-up's own terminal frame, which reaches this same
+      //     sink (the sink's own header names both, and warmupSlice calls its edge
+      //     "a best-effort SECOND edge"). But that edge fires only when a warm-up
+      //     run terminates, so it cannot serve a height change arriving at an
+      //     arbitrary moment: this observer is the only edge reachable inside a
+      //     minimap-panning gesture.
+      //     And a dropped tick is not replayed: the
       //     release flush passes a layoutState, which takes the NON-invalidating
       //     branch of queueMinimapViewportUpdate. The warm-up's terminal-edge
       //     comment names exactly this shape for the widthHandleDragging gate —
