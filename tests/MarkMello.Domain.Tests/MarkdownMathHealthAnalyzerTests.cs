@@ -1150,6 +1150,113 @@ public sealed class MarkdownMathHealthAnalyzerTests
         }
     }
 
+    /// <summary>
+    /// The exact document the two open fold records were MEASURED on, and the whole of
+    /// what this Domain surface can be asked to do with it.
+    ///
+    /// <para>Line 3 <c>Basic $20 - Pro</c> / line 4 <c>$30</c> is the shape
+    /// <c>2026-08-20-the-fold-fabricates-formulas-without-any-block-marker</c> names: the
+    /// hyphen is MID-LINE, so rule G sees no opening marker to refuse, the fold reaches
+    /// line 4 and accumulates <c>Basic $20 - Pro $30</c> — the fabricated span reading
+    /// "20 minus Pro". Lines 6-7 <c>- Basic $20</c> / <c>- Pro $30</c> are the list-marker
+    /// shape from
+    /// <c>2026-08-20-health-analyzer-offers-repairs-that-gain-nothing-and-destroy-text</c>,
+    /// which rule G DOES refuse — so the fold stops and each line reports on its own.
+    /// Both shapes still emit the defect, and neither may carry an applicable edit.</para>
+    ///
+    /// <para>The two <c>LatexDisplayMath</c> blocks are not decoration. They are the
+    /// positive control: this document really does mint fixes, so "the fold's lines come
+    /// back unchanged" is a statement about the fold and not about an apply that did
+    /// nothing.</para>
+    /// </summary>
+    private const string FoldFabricationDocument =
+        "# Pricing\n"                        // 1
+        + "\n"                               // 2
+        + "Basic $20 - Pro\n"                // 3  folds into line 4 — no block marker
+        + "$30\n"                            // 4
+        + "\n"                               // 5
+        + "- Basic $20\n"                    // 6  rule G refuses the join
+        + "- Pro $30\n"                      // 7
+        + "\n"                               // 8
+        + "\\[OCR unreadable: fragment\\]\n" // 9  single-line, mints 1 fix
+        + "\n"                               // 10
+        + "\\[\n"                            // 11 multi-line, mints 2 fixes
+        + "E = mc^2\n"                       // 12
+        + "\\]\n";                           // 13
+
+    private static string Inventory(MarkdownMathHealthResult result)
+        => string.Join(
+            " | ",
+            result.Defects.Select(defect =>
+                $"{defect.Kind}@{defect.LineNumber} joined={defect.JoinedLineCount} "
+                + $"known={defect.HasKnownCorrection} fixes={defect.DelimiterFixes.Count}"));
+
+    /// <summary>
+    /// Mechanism 2 of the property those two records are held open by: there is NOTHING
+    /// TO APPLY. Asserted by name over the records' own fixture, and then composed — a
+    /// caller that gathers every fix the result minted, which is the most any caller may
+    /// ask for, still gets the folded lines back byte-identical.
+    ///
+    /// <para>Distinct from <see cref="WrappedInlineMathNeverOffersADelimiterFix"/> above,
+    /// which sweeps a different shape list and stops at the per-defect list. Neither the
+    /// mid-line-hyphen fabrication shape nor the applied composition appears there.</para>
+    /// </summary>
+    [Fact]
+    public void TheFoldFabricationShapeMintsNoFixAndSurvivesEveryMintedFixByteIdentical()
+    {
+        var result = MarkdownMathHealthAnalyzer.Analyze(FoldFabricationDocument);
+
+        // NOT VACUOUS, and the whole inventory rather than a count: the fold really does
+        // reach line 4 across no block marker and close the span there (joined = 2), rule
+        // G really does refuse lines 6 and 7 (joined = 1, span left open), and both
+        // LatexDisplayMath shapes are present — so this one document carries a live
+        // counter-example for each clause of the surface's reportability rule.
+        Assert.Equal(
+            "WrappedInlineMath@3 joined=2 known=True fixes=0"
+            + " | WrappedInlineMath@6 joined=1 known=False fixes=0"
+            + " | WrappedInlineMath@7 joined=1 known=False fixes=0"
+            + " | LatexDisplayMath@9 joined=1 known=True fixes=1"
+            + " | LatexDisplayMath@11 joined=3 known=True fixes=2",
+            Inventory(result));
+
+        var wrapped = result.Defects
+            .Where(defect => defect.Kind == MarkdownMathDefectKind.WrappedInlineMath)
+            .ToList();
+
+        // By KIND, not by count: no defect of this class carries an applicable edit.
+        Assert.Equal(3, wrapped.Count);
+        Assert.All(wrapped, defect => Assert.Empty(defect.DelimiterFixes));
+
+        // The composition. ApplyAll asks for every fix in the result at once.
+        var applied = ApplyAll(result).Split('\n');
+        var source = FoldFabricationDocument.Split('\n');
+
+        // A fabrication is a line JOIN, so the line count is itself an assertion.
+        Assert.Equal(source.Length, applied.Length);
+
+        foreach (var defect in wrapped)
+        {
+            for (var line = defect.LineNumber; line < defect.LineNumber + defect.JoinedLineCount; line++)
+            {
+                Assert.Equal(source[line - 1], applied[line - 1]);
+            }
+        }
+
+        // Named individually as well, because the loop above would be satisfied by an
+        // analyzer that stopped reporting the class: these are the four lines the records
+        // measured being destroyed.
+        Assert.Equal("Basic $20 - Pro", applied[2]);
+        Assert.Equal("$30", applied[3]);
+        Assert.Equal("- Basic $20", applied[5]);
+        Assert.Equal("- Pro $30", applied[6]);
+
+        // The positive control: the apply was not a no-op.
+        Assert.Equal("$$OCR unreadable: fragment$$", applied[8]);
+        Assert.Equal("$$", applied[10]);
+        Assert.Equal("E = mc^2", applied[11]);
+        Assert.Equal("$$", applied[12]);
+    }
+
     // The document both all-selections sweeps below share: a multi-line block, a
     // wrapped-inline span that mints nothing, a single-line block, and a second
     // multi-line block — 3 fixable defects carrying 5 fixes between them.

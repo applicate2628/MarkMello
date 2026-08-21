@@ -675,6 +675,150 @@ public sealed class DocumentHealthReviewPanelTests
         }
     }
 
+    // ---- The fold-fabrication class reaches neither surface ------------------------------
+    //
+    // Two bug records are held open by ONE property: whatever this preview applies must
+    // never be able to reach a WrappedInlineMath defect. Two mechanisms hold it, and both
+    // were STRUCTURAL arguments about the present shape of two call sites until these
+    // tests — an arrangement one refactor away from being lost in silence, exactly like
+    // the far-jump block-index fix that holds only while every live-block selector still
+    // carries ":not(.is-rendered)".
+    //
+    //   1. IsReportable admits only "LatexDisplayMath && JoinedLineCount > 1", and
+    //      BuildDocumentHealthReview REUSES that rule rather than restating it.
+    //   2. ScanWrappedInlineMath mints no MarkdownDelimiterFix, so the sheet has nothing
+    //      of this class to apply even if a row for one ever appeared.
+    //
+    // The fixture is the records' OWN measured input, not an invented one. Line 3
+    // "Basic $20 - Pro" / line 4 "$30" is the shape
+    // 2026-08-20-the-fold-fabricates-formulas-without-any-block-marker was measured on:
+    // the hyphen is MID-LINE, so rule G sees no opening marker to refuse and the fold
+    // accumulates "Basic $20 - Pro $30" — the fabricated span reading "20 minus Pro".
+    // Lines 6-7 are the list-marker shape from the sibling record, which rule G refuses.
+    //
+    // Measured against the shipped analyzer, this one document yields:
+    //   WrappedInlineMath@3  joined=2  fixes=0     <- the fabrication; joined > 1, so it
+    //                                                 is admitted the moment the Kind
+    //                                                 clause is dropped
+    //   WrappedInlineMath@6  joined=1  fixes=0
+    //   WrappedInlineMath@7  joined=1  fixes=0
+    //   LatexDisplayMath@9   joined=1  fixes=1     <- admitted the moment the
+    //                                                 JoinedLineCount clause is dropped
+    //   LatexDisplayMath@11  joined=3  fixes=2     <- the ONE reportable defect
+    // so each clause has a live counter-example here and neither can be widened quietly.
+
+    private const string FoldFabricationDocument =
+        "# Pricing\n"                        // 1
+        + "\n"                               // 2
+        + "Basic $20 - Pro\n"                // 3
+        + "$30\n"                            // 4
+        + "\n"                               // 5
+        + "- Basic $20\n"                    // 6
+        + "- Pro $30\n"                      // 7
+        + "\n"                               // 8
+        + "\\[OCR unreadable: fragment\\]\n" // 9
+        + "\n"                               // 10
+        + "\\[\n"                            // 11
+        + "E = mc^2\n"                       // 12
+        + "\\]\n";                           // 13
+
+    [Fact]
+    public async Task TheFoldFabricationClassRaisesNoBannerCountAndNoReviewRow()
+    {
+        var harness = await OpenFoldFabricationAsync();
+
+        // The control, so nothing below can pass by the detector going quiet: the
+        // analyzer really does report this class, and really does report one member of it
+        // whose JoinedLineCount is greater than one.
+        var defects = MarkdownMathHealthAnalyzer.Analyze(FoldFabricationDocument).Defects;
+        var wrappedLines = defects
+            .Where(d => d.Kind == MarkdownMathDefectKind.WrappedInlineMath)
+            .Select(d => d.LineNumber)
+            .ToArray();
+        Assert.Equal([3, 6, 7], wrappedLines);
+        Assert.Contains(
+            defects,
+            d => d.Kind == MarkdownMathDefectKind.WrappedInlineMath && d.JoinedLineCount > 1);
+        Assert.Contains(
+            defects,
+            d => d.Kind == MarkdownMathDefectKind.LatexDisplayMath && d.JoinedLineCount == 1);
+
+        // The BANNER first, because counting reportable defects builds no rows: a widening
+        // of either reportability clause is answered here, before the sheet is involved.
+        Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
+        Assert.Equal(1, harness.ViewModel.DocumentMathDefectCount);
+
+        harness.ViewModel.OpenDocumentHealthReviewCommand.Execute(null);
+        Assert.Equal(DocumentHealthReviewState.Reviewing, harness.ViewModel.DocumentHealthReviewState);
+
+        var rows = harness.ViewModel.DocumentHealthReviewRows;
+
+        // The positive control for the assertions after it: the sheet is populated, so
+        // "no row of this class" is a ruling and not an empty sheet.
+        Assert.NotEmpty(rows);
+        Assert.Equal([11], rows.Select(r => r.LineNumber));
+
+        // The class BY NAME rather than by count. "No row stands where the analyzer
+        // reported a WrappedInlineMath defect" survives a renumbered fixture; "the count
+        // is 1" would not, and would be satisfied by the wrong single row.
+        Assert.NotEmpty(wrappedLines);
+        Assert.DoesNotContain(rows, r => wrappedLines.Contains(r.LineNumber));
+
+        // Mechanism 2 seen from the sheet: every row that exists carries fixes, so no row
+        // can be one of the fix-less classes wearing a reportable line number.
+        Assert.All(rows, r => Assert.NotEmpty(r.Fixes));
+    }
+
+    [Fact]
+    public async Task ApplyingTheReviewSheetLeavesEveryFoldFabricationLineByteIdentical()
+    {
+        var harness = await OpenFoldFabricationAsync();
+        harness.ViewModel.OpenDocumentHealthReviewCommand.Execute(null);
+        harness.ViewModel.ApplyDocumentHealthReviewCommand.Execute(null);
+
+        var applied = harness.ViewModel.EditorSession!.SourceText.Split('\n');
+        var source = FoldFabricationDocument.Split('\n');
+
+        // The damage both records describe is a line JOIN, so the line count is itself an
+        // assertion: nothing was combined.
+        Assert.Equal(source.Length, applied.Length);
+
+        // The four lines the records measured being destroyed, named one by one.
+        Assert.Equal("Basic $20 - Pro", applied[2]);
+        Assert.Equal("$30", applied[3]);
+        Assert.Equal("- Basic $20", applied[5]);
+        Assert.Equal("- Pro $30", applied[6]);
+
+        // The single-line bracket span the sheet never offered, likewise untouched.
+        Assert.Equal("\\[OCR unreadable: fragment\\]", applied[8]);
+
+        // The positive control: this apply really did write something.
+        Assert.Equal("$$", applied[10]);
+        Assert.Equal("E = mc^2", applied[11]);
+        Assert.Equal("$$", applied[12]);
+    }
+
+    /// <summary>
+    /// Mechanism 1's second half, which no behavioural test can reach: the sheet must
+    /// REUSE the banner's rule, not restate it. A restatement that is correct today
+    /// passes every assertion above and is precisely the silent drift the two records
+    /// name — one owner learning something the copy does not.
+    /// </summary>
+    [Fact]
+    public void TheReviewSheetReusesTheBannersReportableRuleAndDoesNotRestateIt()
+    {
+        var source = ReadRepositorySource(
+            "src", "MarkMello.Presentation", "ViewModels", "MainWindowViewModel.DocumentHealthReview.cs");
+
+        Assert.Contains("if (IsReportable(defect))", source, StringComparison.Ordinal);
+
+        // Neither clause of that rule may be re-typed here. Matched on the type name and
+        // the property name rather than on a whole expression, so a reordered or
+        // reformatted copy is caught as readily as a verbatim one.
+        Assert.DoesNotContain("MarkdownMathDefectKind", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("JoinedLineCount", source, StringComparison.Ordinal);
+    }
+
     // ---- Structural guards ----------------------------------------------------------------
 
     [Fact]
@@ -743,6 +887,16 @@ public sealed class DocumentHealthReviewPanelTests
         await harness.ViewModel.OpenPathAsync(path);
         harness.ViewModel.AnalyzeCurrentDocumentHealth();
         Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
+        return harness;
+    }
+
+    private static async Task<TestHarness> OpenFoldFabricationAsync()
+    {
+        var harness = CreateHarness();
+        var path = TempPath("health-review-fold-fabrication.md");
+        harness.Loader.Sources[path] = new MarkdownSource(path, Path.GetFileName(path), FoldFabricationDocument);
+        await harness.ViewModel.OpenPathAsync(path);
+        harness.ViewModel.AnalyzeCurrentDocumentHealth();
         return harness;
     }
 
