@@ -5,9 +5,23 @@ export type LoadDocumentMessage = {
   renderId?: number;
   cacheKey?: string | null;
   skipFrameWait?: boolean;
-  // PE r2 item G — host-provided per-document mermaid presence flag,
-  // populated from C#'s `body.HasMermaidBlock` at the IPC boundary
-  // (ApplicateWebMarkdownDocumentView.cs:557, IPC type at renderer.ts:108).
+  // PE r2 item G — host-provided per-document mermaid presence flag. The host
+  // computes it as `body.HasMermaidBlock`, returned by
+  // ApplicateHtmlMarkdownRenderer.RenderBodyAsync, and puts it on the
+  // load-document message inside
+  // ApplicateWebMarkdownDocumentView.QueueRenderShellAsync; renderer.ts copies
+  // it across in handleHostMessage's "load-document" arm. The type is declared
+  // HERE, not in renderer.ts.
+  //
+  // (Re-anchored 2026-08-21, because BOTH line numbers that stood here were
+  // dead: `ApplicateWebMarkdownDocumentView.cs:557` had drifted onto an
+  // unrelated comment about TOC-empty-on-open, and `renderer.ts:108` onto the
+  // tail of a Window declaration. The identical `.cs:557` citation was
+  // corrected in renderer.ts by `455b8bd`; this second copy survived because
+  // the audit that found the first one scoped itself to renderer.ts. A wrong
+  // citation propagates by copy, so finding one is a reason to search for its
+  // siblings.)
+  //
   // Threaded down into runInitialRenderPipeline so its mermaid init/render
   // calls skip when false. `undefined` defaults to running (backward-compat
   // for older docs that don't carry the flag).
