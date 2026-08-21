@@ -1072,15 +1072,41 @@ public sealed class ApplicateViewerViewTests
     // through the OLD predicate's second disjunct (the "only-forward raising" escape,
     // deleted 2026-08-12), and ContentWidthSetting rounded the fractional ceiling UP
     // to an int. The next layout could then only deliver the unrounded ceiling, which
-    // is strictly less than the value just stored. R <= A is what refuses it now: the
-    // outward request is above the ceiling, so no ceiling-derived number ever reaches
-    // the preference.
+    // is strictly less than the value just stored.
+    //
+    // ShouldPersistWidthDrag's R <= A refuses the request that USED to reach the store,
+    // so the ceiling A itself no longer reaches the preference. It does NOT close the
+    // round trip, and the wording that stood here until 2026-08-21 -- "no ceiling-derived
+    // number ever reaches the preference" -- was read as saying that it did. Corrected
+    // after the claim was refuted by measurement against the shipped code: the gate
+    // compares doubles, but ContentWidthSetting stores
+    // (int)Math.Round(value, MidpointRounding.AwayFromZero) AFTER the gate has passed,
+    // so a request the gate admits can still be rounded past A on the way in. Measured
+    // on this file's own geometry (bounds 900, reservation 168.2 -> A = 555.8):
+    //
+    //   P=500  R=554.6  gate=True  stored=555  delivered=555.0  CONSTRAINED=False
+    //   P=500  R=555.6  gate=True  stored=556  delivered=555.8  CONSTRAINED=True
+    //
+    // The second row is the same permanently-false disclosure the record is about,
+    // reached by a different route: the application rounds its own request up past a
+    // width the window could have honoured, then reports the window is too narrow. The
+    // admitting window is R in [555.5, 555.8]; it opens only where A's fractional part
+    // exceeds 0.5, and is (frac(A) - 0.5) px wide -- about 0.15 px of pointer travel
+    // here, since CalculateWidthDragContentWidth moves R by 2 px per px of travel.
+    //
+    // WHAT THE TEST BELOW DOES AND DOES NOT COVER. It covers the ceiling-derived commit
+    // the record named. It does NOT reach that rounding: OutwardDeltaX is 1000, which
+    // CalculateWidthDragContentWidth turns into R = 2500, far above A, so the gate
+    // refuses long before any rounding happens. Nothing here is a regression guard for
+    // the round-up. That defect is filed separately, and the assertion below is
+    // deliberately left as it stands.
     //
     // The fractional ceiling comes from the minimap reservation, which is the one
     // input on this path that is a raw renderer-reported double: TryReadMinimapState
-    // (ApplicateWebMarkdownDocumentView.cs:4353-4364) range-checks it and does not
-    // round it. Host bounds cannot supply the fraction here -- Avalonia layout
-    // rounding snaps Bounds.Width to whole pixels at the headless scale of 1.
+    // (ApplicateWebMarkdownDocumentView.cs) range-checks it -- finite, not negative,
+    // and under MaxRendererReportedMinimapReservedWidth -- and does not round it. Host
+    // bounds cannot supply the fraction here -- Avalonia layout rounding snaps
+    // Bounds.Width to whole pixels at the headless scale of 1.
     private const double FractionalMinimapReservedWidth = 168.2;
 
     [Fact]

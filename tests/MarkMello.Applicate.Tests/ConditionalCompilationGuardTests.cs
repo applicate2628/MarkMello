@@ -47,9 +47,12 @@ public sealed class ConditionalCompilationGuardTests
     // failure without recording the consequence defeats the guard.
     private static readonly string[] Allowlist =
     [
-        // 53 call sites, stderr. Carried the attribute since birth. Whether
-        // that is deliberate (hot path, string interpolation) or vestigial
-        // scaffolding is unsettled and belongs to the owner, not to a lane.
+        // Many call sites across MarkMello.Applicate.Desktop, stderr. Carried
+        // the attribute since birth. Whether that is deliberate (hot path,
+        // string interpolation) or vestigial scaffolding is unsettled and
+        // belongs to the owner, not to a lane. (Snapshot 2026-08-21: 60 in
+        // src/. A dated reading, not an anchor and not asserted -- this guard
+        // pins the SET of conditional members, never one member's call count.)
         "MarkMello.Applicate.Desktop.Diagnostics.ApplicateTrace.ModeToggle(DEBUG)",
         // 1 call site, stdout. Release still fills the timing snapshot, but
         // the audit found no production consumer of that snapshot at all.

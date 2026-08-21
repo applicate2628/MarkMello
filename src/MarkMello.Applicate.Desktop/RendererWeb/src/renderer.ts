@@ -253,11 +253,11 @@ let layoutReadyGeneration = 0;
 // layoutReadyGeneration is bumped from two places with two different meanings: the document
 // lifecycle owner (resetModuleGlobalsForLoadDocument) AND every scheduleLayoutReady. Read as
 // a supersession token it therefore reports a false positive on the load's own layout-ready
-// — the code already documents that failure twice, in renderMath's Phase B guard (:1014-1019,
-// "dead on every initial render") and in postCachedHeadings (:3957-3963, runtime: queued
+// — the code already documents that failure twice, in renderMath's Phase B staleness guard
+// ("dead on every initial render") and in postCachedHeadings (runtime: queued
 // gen 9 → fired at gen 10 → aborted). Both fixes moved OFF the counter rather than
-// re-deriving from it. Line numbers here are secondary: the two comments are named by their
-// owning function because anchors in this file drift.
+// re-deriving from it. Anchored on the owning function alone: the line numbers that used to
+// stand here had drifted by 2026-08-21, because anchors in this file drift.
 //
 // Sole writer: resetModuleGlobalsForLoadDocument, which loadDocument.ts routes every
 // load-document, load-cached-document and clear-document through — the same routing
@@ -453,9 +453,9 @@ function createProcessedDocumentCacheKey(html: string, theme: RendererTheme): st
 // ApplicateWebMarkdownDocumentView sends it as `load-document.cacheKey`; the
 // renderer's own three-segment key above is only the fallback for a load that
 // arrived without one. Both put the theme first, `|`-delimited, and both draw it
-// from the same three tokens (GetThemeName:4791-4796 returns exactly "dark" |
-// "classic-white" | "light"), so the first segment is the generation under
-// either producer.
+// from the same three tokens (ApplicateWebMarkdownDocumentView.GetThemeName
+// returns exactly "dark" | "classic-white" | "light"), so the first segment is
+// the generation under either producer.
 //
 // A key in neither shape yields "" and therefore reads as unreachable. That
 // direction is deliberate: if the layout ever drifts on either side of the
@@ -5049,8 +5049,10 @@ function applyReadingPreferences(message: Extract<HostMessage, { type: "reading-
   // host truth, and it must be atomic with its own arrival. Deferring it to a
   // frame made "the host has told us" and "we act on what the host told us" two
   // separate instants, and the host posts reading-preferences and load-document
-  // back-to-back (ApplicateWebMarkdownDocumentView.cs :2827-2831 raise the shell
-  // gate through a RunContinuationsAsynchronously TCS :1867, so both are queued
+  // back-to-back (ApplicateWebMarkdownDocumentView.HandleWebMessageBody raises
+  // the shell gate in its `document-ready` shell arm, through the
+  // RunContinuationsAsynchronously TCS that QueueRenderShellAsync creates, and
+  // calls SendReadingPreferences in that same arm, so both are queued
   // before the load's continuation runs). Two messages posted back-to-back have
   // no frame between them, so the load's chrome pass read the DEFAULTS and
   // refused the minimap with `host-prefs-missing`; the frame then arrived, the
@@ -5081,14 +5083,14 @@ function applyReadingPreferences(message: Extract<HostMessage, { type: "reading-
 // calls it for every message that did NOT already publish.
 //
 // Writers, enumerated by name (not by call shape) — both sets verified:
-//   hasReceivedHostPreferences: this function (:4996) is the ONLY writer past
-//     the `false` initializer at :127. The arrival flag and the values it
-//     vouches for therefore cannot be published apart.
-//   lastAppliedReadingPreferences: this function (:5052) is the only writer of
-//     the WHOLE record and the only one on the preferences path, but it is NOT
-//     the only writer. Two width-drag syncs also write it, each replacing the
-//     single `maxWidth` field: handleWidthHandlePointerUp (:3212-3221) and
-//     cancelWidthHandleDrag (:3252-3261). Both exist because the drag applies
+//   hasReceivedHostPreferences: publishReadingPreferences — this function — is
+//     the ONLY writer past the module-scope `false` initializer. The arrival
+//     flag and the values it vouches for therefore cannot be published apart.
+//   lastAppliedReadingPreferences: publishReadingPreferences is the only writer
+//     of the WHOLE record and the only one on the preferences path, but it is
+//     NOT the only writer. Two width-drag syncs also write it, each replacing
+//     the single `maxWidth` field: handleWidthHandlePointerUp and
+//     cancelWidthHandleDrag. Both exist because the drag applies
 //     --mm-document-max-width directly, bypassing this path, so the tracked
 //     value must be re-synced to the DOM or the next host echo diffs against a
 //     stale width and skips re-applying it. Do not reason about this value as
@@ -5406,8 +5408,10 @@ function handleHostMessage(raw: unknown): void {
     if (target) {
       // The host arms a one-shot latch on the clicked id and swallows every
       // active-heading update until that id comes back (MainWindowViewModel
-      // .TableOfContents.cs:115 / :133-139) -- that is how it avoids flickering
-      // the TOC through the headings the smooth scroll passes over.
+      // .TableOfContents.cs: ScrollToHeading arms it,
+      // UpdateActiveHeadingFromRenderer swallows and then clears it) -- that is
+      // how it avoids flickering the TOC through the headings the smooth scroll
+      // passes over.
       //
       // But when the clicked heading is ALREADY the active one, scrollIntoView
       // moves nothing, so no intersection changes, so the observer below never
@@ -5488,10 +5492,12 @@ function handleHostMessage(raw: unknown): void {
     if (message.skipFrameWait !== undefined) {
       loadMessage.skipFrameWait = message.skipFrameWait;
     }
-    // PE r2 item G — propagate hasMermaid from the IPC payload (host computes
-    // this from ApplicateHtmlMarkdownRenderer.RenderBodyAsync at
-    // ApplicateWebMarkdownDocumentView.cs:557). Undefined → mermaid runs by
-    // default; false → mermaid init+render are skipped in the pipeline.
+    // PE r2 item G — propagate hasMermaid from the IPC payload (the host sends
+    // it as load-document.hasMermaid, from the HasMermaidBlock that
+    // ApplicateHtmlMarkdownRenderer.RenderBodyAsync returns, in
+    // ApplicateWebMarkdownDocumentView.QueueRenderShellAsync). Undefined →
+    // mermaid runs by default; false → mermaid init+render are skipped in the
+    // pipeline.
     if (message.hasMermaid !== undefined) {
       loadMessage.hasMermaid = message.hasMermaid;
     }
