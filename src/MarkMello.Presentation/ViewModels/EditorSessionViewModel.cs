@@ -258,7 +258,7 @@ public sealed class EditorSessionViewModel : ObservableObject
     /// <see cref="ApplyLoadedDocument"/> on the session instance that is ALREADY
     /// bound to the view (MainWindowViewModel.ApplyLoadedDocument mutates it in
     /// place rather than swapping the reference), so they raise exactly the same
-    /// <see cref="SourceText"/> event that a health repair or a table-cell commit
+    /// <see cref="SourceText"/> event that a task-checkbox toggle or a table-cell commit
     /// raises. This counter is the discriminator; a change in it means "the text
     /// underneath you is a different document now, discard what you derived".
     /// </para>
