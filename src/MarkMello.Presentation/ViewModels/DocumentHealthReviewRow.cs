@@ -50,6 +50,13 @@ public sealed partial class DocumentHealthReviewRow : ObservableObject
         _localization = localization ?? throw new ArgumentNullException(nameof(localization));
         _onIncludedChanged = onIncludedChanged ?? throw new ArgumentNullException(nameof(onIncludedChanged));
 
+        if (defect.DelimiterFixes.Count == 0)
+        {
+            throw new ArgumentException(
+                "A document-health review row requires the defect's delimiter fixes.",
+                nameof(defect));
+        }
+
         LineNumber = defect.LineNumber;
         Fixes = defect.DelimiterFixes;
 

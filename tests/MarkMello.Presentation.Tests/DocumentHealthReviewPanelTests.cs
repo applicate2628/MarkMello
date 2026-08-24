@@ -129,6 +129,27 @@ public sealed class DocumentHealthReviewPanelTests
     // ---- Atomicity ---------------------------------------------------------------------
 
     [Fact]
+    public void RowRejectsAReportableDefectThatOffersNoDelimiterFixes()
+    {
+        // IsReportable deliberately admits this shape by kind and joined-line span. The
+        // production analyzer mints its two fixes today, but a review row cannot render
+        // the named opening and closing lines when that producer contract is broken.
+        var defect = new MarkdownMathDefect(
+            MarkdownMathDefectKind.LatexDisplayMath,
+            LineNumber: 3,
+            JoinedLineCount: 3,
+            HasKnownCorrection: true);
+
+        var exception = Assert.Throws<ArgumentException>(() => new DocumentHealthReviewRow(
+            defect,
+            ["\\[", "E = mc^2", "\\]"],
+            new LocalizationService(AppLanguage.English),
+            static () => { }));
+
+        Assert.Equal("defect", exception.ParamName);
+    }
+
+    [Fact]
     public async Task ExcludingARowRemovesBothOfItsDelimiterFixes()
     {
         var harness = await OpenFixtureAsync();
