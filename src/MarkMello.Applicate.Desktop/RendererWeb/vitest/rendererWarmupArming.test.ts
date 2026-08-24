@@ -216,11 +216,19 @@ describe("cache-restore warm-up arming", () => {
     expect(end).toBeGreaterThan(start);
     const restorePath = source.slice(start, end);
 
-    const layoutReadyAt = restorePath.indexOf("postCachedLayoutReady()");
+    const layoutReadyAt = restorePath.indexOf("postCachedLayoutReady(renderId);");
     const postReadyAt = restorePath.indexOf("postPostReadyEnhancementsComplete(");
     expect(layoutReadyAt).toBeGreaterThan(-1);
     expect(postReadyAt).toBeGreaterThan(-1);
     expect(layoutReadyAt).toBeLessThan(postReadyAt);
+    expect(restorePath).not.toContain("postCachedLayoutReady(renderId ?? currentDocumentRenderId)");
+    const cachedLayoutStart = source.indexOf("function postCachedLayoutReady(");
+    const cachedLayoutEnd = source.indexOf("function queueCachedGeometryRefresh(", cachedLayoutStart);
+    expect(cachedLayoutStart).toBeGreaterThan(-1);
+    expect(cachedLayoutEnd).toBeGreaterThan(cachedLayoutStart);
+    const cachedLayoutPath = source.slice(cachedLayoutStart, cachedLayoutEnd);
+    expect(cachedLayoutPath).toContain("const capturedRenderId = renderId ?? 0");
+    expect(cachedLayoutPath).toContain("renderId: capturedRenderId");
 
     // The flag preserveCurrentProcessedDocument gates on must be raised on this
     // synchronous burst, not handed to a later frame (B-1 as source text).

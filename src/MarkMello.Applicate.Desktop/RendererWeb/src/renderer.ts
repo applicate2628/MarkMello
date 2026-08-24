@@ -56,6 +56,7 @@ import {
 import {
   blockDocumentTop,
   collectLiveDocumentBlockElements,
+  LIVE_DOCUMENT_ROOT_SELECTOR,
   liveBlockSelectorForIndex,
   createBlockElementIndex,
   elementTopWithinContainer,
@@ -2501,7 +2502,22 @@ function findBottomVisibleBlockIndex(): number | null {
   );
 }
 
-function postScroll(suppressed = false): CachedLayoutState | null {
+function postScrollMessage(
+  renderId: number | null | undefined,
+  scrollTop: number,
+  scrollHeight: number,
+  clientHeight: number,
+  topBlockIndex: number | null,
+): void {
+  const stampedRenderId = renderId ?? 0;
+  if (!Number.isFinite(stampedRenderId)) {
+    return;
+  }
+
+  postHostMessage({ type: "scroll", scrollTop, scrollHeight, clientHeight, topBlockIndex, renderId: stampedRenderId });
+}
+
+function postScroll(renderId: number | null = currentDocumentRenderId, suppressed = false): CachedLayoutState | null {
   if (suppressed) {
     minimapDragSuppressedScrollFrames++;
     // Still publish the scroll POSITION so the host scrollbar overlay tracks the
@@ -2510,13 +2526,7 @@ function postScroll(suppressed = false): CachedLayoutState | null {
     // window update) stays suppressed; those recompute on the final unsuppressed
     // postScroll at drag end.
     const draggedScrollState = getScrollState();
-    postHostMessage({
-      type: "scroll",
-      scrollTop: draggedScrollState.scrollTop,
-      scrollHeight: draggedScrollState.scrollHeight,
-      clientHeight: draggedScrollState.clientHeight,
-      topBlockIndex: lastKnownLayoutState?.topBlockIndex ?? null,
-    });
+    postScrollMessage(renderId, draggedScrollState.scrollTop, draggedScrollState.scrollHeight, draggedScrollState.clientHeight, lastKnownLayoutState?.topBlockIndex ?? null);
     return null;
   }
 
@@ -2533,13 +2543,7 @@ function postScroll(suppressed = false): CachedLayoutState | null {
   // cached-restore state and NOT a declared key of the `scroll` wire message.
   // Spreading it leaked topBlockOffsetPx onto the wire (DRIFT-2). List the four
   // declared fields explicitly — the same shape the other scroll post sites use.
-  postHostMessage({
-    type: "scroll",
-    scrollTop: layoutState.scrollTop,
-    scrollHeight: layoutState.scrollHeight,
-    clientHeight: layoutState.clientHeight,
-    topBlockIndex: layoutState.topBlockIndex,
-  });
+  postScrollMessage(renderId, layoutState.scrollTop, layoutState.scrollHeight, layoutState.clientHeight, layoutState.topBlockIndex);
   if (minimapDragFinalFlushPending) {
     minimapDragFinalFlushPending = false;
     emitMinimapDragSuppressPerfMark("mm-minimap-drag-suppress-end", {
@@ -2678,13 +2682,7 @@ function postLayoutReady(renderId: number | null): void {
     const topBlockIndex = findTopVisibleBlockIndex();
     lastKnownLayoutState = { ...scrollState, topBlockIndex, topBlockOffsetPx: topBlockOffsetForIndex(topBlockIndex, scrollState.scrollTop) };
     recordScrollIpc();
-    postHostMessage({
-      type: "scroll",
-      scrollTop: scrollState.scrollTop,
-      scrollHeight: scrollState.scrollHeight,
-      clientHeight: scrollState.clientHeight,
-      topBlockIndex
-    });
+    postScrollMessage(renderId, scrollState.scrollTop, scrollState.scrollHeight, scrollState.clientHeight, topBlockIndex);
     postHostMessage({
       type: "layout-ready",
       scrollTop: scrollState.scrollTop,
@@ -2705,7 +2703,8 @@ function postLayoutReady(renderId: number | null): void {
   }
 }
 
-function postCachedLayoutReady(): void {
+function postCachedLayoutReady(renderId: number | null | undefined): void {
+  const capturedRenderId = renderId ?? 0;
   const cachedLayoutState = restoredCachedLayoutState;
   restoredCachedLayoutState = null;
   let layoutState: CachedLayoutState;
@@ -2718,13 +2717,7 @@ function postCachedLayoutReady(): void {
   }
   lastKnownLayoutState = { ...layoutState };
   recordScrollIpc();
-  postHostMessage({
-    type: "scroll",
-    scrollTop: layoutState.scrollTop,
-    scrollHeight: layoutState.scrollHeight,
-    clientHeight: layoutState.clientHeight,
-    topBlockIndex: layoutState.topBlockIndex
-  });
+  postScrollMessage(capturedRenderId, layoutState.scrollTop, layoutState.scrollHeight, layoutState.clientHeight, layoutState.topBlockIndex);
   // DIAGNOSTIC boundary, block A — the LAST renderer statement before the
   // layout-ready the host stamps as `ipc-layout-ready`. Whatever remains
   // between this mark and that host line is the renderer→host hop itself, not
@@ -2732,7 +2725,7 @@ function postCachedLayoutReady(): void {
   // cache or was recomputed here, i.e. whether the getScrollState +
   // findTopVisibleBlockIndex pair above ran at all.
   postPerfMark("mm-restore-layout-ready-pre-post", {
-    renderId: currentDocumentRenderId,
+    renderId: capturedRenderId,
     cachedState: cachedLayoutState !== null,
     t: perfMarkTime(),
   });
@@ -2742,7 +2735,7 @@ function postCachedLayoutReady(): void {
     scrollHeight: layoutState.scrollHeight,
     clientHeight: layoutState.clientHeight,
     cached: true,
-    renderId: currentDocumentRenderId
+    renderId: capturedRenderId
   });
   // The SECOND readiness exit: a fully-rendered cache hit never reaches scheduleLayoutReady, so
   // hooking only that one would leave this path's observer permanently disconnected.
@@ -2750,11 +2743,11 @@ function postCachedLayoutReady(): void {
   postPerfMark("mm-layout-ready", { cached: true });
   flushPostLayoutReadyWork();
   if (cachedLayoutState !== null) {
-    queueCachedGeometryRefresh(cachedLayoutState.topBlockIndex);
+    queueCachedGeometryRefresh(cachedLayoutState.topBlockIndex, renderId);
   }
 }
 
-function queueCachedGeometryRefresh(_previousTopBlockIndex: number | null): void {
+function queueCachedGeometryRefresh(_previousTopBlockIndex: number | null, renderId: number | null | undefined): void {
   const cacheKey = currentDocumentCacheKey;
   window.clearTimeout(cachedGeometryRefreshTimer);
   cachedGeometryRefreshTimer = window.setTimeout(() => {
@@ -2768,13 +2761,7 @@ function queueCachedGeometryRefresh(_previousTopBlockIndex: number | null): void
     const layoutState = { ...scrollState, topBlockIndex: freshTopBlockIndex, topBlockOffsetPx: topBlockOffsetForIndex(freshTopBlockIndex, scrollState.scrollTop) };
     lastKnownLayoutState = { ...layoutState };
     recordScrollIpc();
-    postHostMessage({
-      type: "scroll",
-      scrollTop: layoutState.scrollTop,
-      scrollHeight: layoutState.scrollHeight,
-      clientHeight: layoutState.clientHeight,
-      topBlockIndex: layoutState.topBlockIndex
-    });
+    postScrollMessage(renderId, layoutState.scrollTop, layoutState.scrollHeight, layoutState.clientHeight, layoutState.topBlockIndex);
   }, 180);
 }
 
@@ -3414,7 +3401,6 @@ function getDocumentScrollMetrics(): { documentHeight: number; viewportHeight: n
 // producer cannot change its marker and leave this derivation silently reading a
 // class nobody sets. Pinned by vitest/minimapReadinessInventory.test.ts.
 const UNREALIZED_BLOCK_SELECTOR = "body > main.mm-document > *:not(.mm-warmed)";
-const DOCUMENT_ROOT_SELECTOR = "body > main.mm-document";
 
 // REALIZED vs SETTLED. "Settled" — no producer will move the height again — is not
 // expressible: the lazy Mermaid IntersectionObserver renders diagrams on scroll for
@@ -3441,7 +3427,7 @@ const DOCUMENT_ROOT_SELECTOR = "body > main.mm-document";
 // let the refusal latch. The refusal one frame later, with blocks present, was
 // correctly deferred. Three of three racing runs showed exactly this.
 function isDocumentExtentUnrealized(): boolean {
-  const documentRoot = document.querySelector(DOCUMENT_ROOT_SELECTOR);
+  const documentRoot = document.querySelector(LIVE_DOCUMENT_ROOT_SELECTOR);
   if (documentRoot === null || documentRoot.firstElementChild === null) {
     return true;
   }
@@ -4436,8 +4422,20 @@ export function __testMirrorRenderedMermaidIntoMinimapCloneForTesting(): void {
 // assert the captured wire shape stays a subset of RENDERER_MESSAGE_KEYS. A
 // stray object spread onto one of these messages (as in DRIFT-2) is then RED at
 // the source. They only forward to the production functions — no test-only wire.
-export function __testEmitScrollForTesting(): void {
-  postScroll(false);
+export function __testEmitScrollForTesting(renderId: number | null = currentDocumentRenderId): void {
+  postScroll(renderId, false);
+}
+
+export function __testSetDocumentRenderIdForTesting(renderId: number | null): void {
+  currentDocumentRenderId = renderId;
+}
+
+export function __testQueueScrollForTesting(renderId: number | null): void {
+  queuePostScroll(renderId);
+}
+
+export function __testEmitCachedLayoutReadyForTesting(renderId: number | null | undefined): void {
+  postCachedLayoutReady(renderId);
 }
 
 export function __testEmitLayoutReadyForTesting(renderId: number | null = null): void {
@@ -4785,7 +4783,7 @@ function handleMinimapPointerUp(event: PointerEvent): void {
   }
   if (wasPanning) {
     minimapDragFinalFlushPending = true;
-    queuePostScroll();
+    queuePostScroll(currentDocumentRenderId);
     if (shouldQueuePreviewSourceLinePost(viewerChromeEnabled)) {
       queuePreviewSourceLinePost();
     }
@@ -6117,7 +6115,7 @@ function buildLoadDocumentDeps(): import("./loadDocument").LoadDocumentDeps {
         renderId: renderId ?? currentDocumentRenderId,
         t: perfMarkTime(),
       });
-      postCachedLayoutReady();
+      postCachedLayoutReady(renderId);
       // armWarmup: false — this runs synchronously with the DOM attach, so the
       // warm-up would otherwise start on the very frames the host's reveal cover
       // is waiting for. Handed to the double rAF in loadDocument.ts instead,
@@ -7079,7 +7077,7 @@ function applyPrintScaleToFit(printableWidthCssPx: number): void {
   const readingContentWidth = Math.max(1, readingColumnWidth - 2 * basePaddingX);
 
   const globalScale = computeGlobalPrintScale(printableWidthCssPx, readingColumnWidth);
-  const main = document.querySelector<HTMLElement>("body > main.mm-document");
+  const main = document.querySelector<HTMLElement>(LIVE_DOCUMENT_ROOT_SELECTOR);
   if (main) {
     main.style.setProperty(PRINT_DOC_SCALE_VAR, `${globalScale}`);
   }
@@ -7087,7 +7085,7 @@ function applyPrintScaleToFit(printableWidthCssPx: number): void {
 }
 
 function clearPrintScaleToFit(): void {
-  const main = document.querySelector<HTMLElement>("body > main.mm-document");
+  const main = document.querySelector<HTMLElement>(LIVE_DOCUMENT_ROOT_SELECTOR);
   if (main) {
     main.style.removeProperty(PRINT_DOC_SCALE_VAR);
   }
@@ -7180,7 +7178,7 @@ document.addEventListener("DOMContentLoaded", () => {
     mathCount: document.querySelectorAll("[data-tex]").length
   });
   shellReadyPosted = true;
-  postScroll();
+  postScroll(currentDocumentRenderId);
 
   // Background observer for handle + minimap repositioning. Observes:
   //   .mm-document — catches max-width / padding changes (host reading-prefs,
@@ -7265,7 +7263,8 @@ document.addEventListener("DOMContentLoaded", () => {
       // math-observation-window recompute defer to the unsuppressed release
       // flush. Read INSIDE the frame, not at schedule time, so a drag that
       // starts between the two is still seen.
-      window.requestAnimationFrame(() => postScroll(isMinimapPanningDrag()));
+      const renderId = currentDocumentRenderId;
+      window.requestAnimationFrame(() => postScroll(renderId, isMinimapPanningDrag()));
     });
     resizeObserver.observe(documentElement);
     resizeObserver.observe(document.body);
@@ -7278,8 +7277,8 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 const queuePostScroll = createScrollCoalescer({
-  postScroll: () => {
-    const layoutState = postScroll(isMinimapPanningDrag());
+  postScroll: (renderId) => {
+    const layoutState = postScroll(renderId, isMinimapPanningDrag());
     if (layoutState !== null) {
       queueMinimapViewportUpdate(layoutState);
     }
@@ -7288,7 +7287,7 @@ const queuePostScroll = createScrollCoalescer({
 });
 
 document.addEventListener("scroll", () => {
-  queuePostScroll();
+  queuePostScroll(currentDocumentRenderId);
   if (shouldQueuePreviewSourceLinePost(viewerChromeEnabled)) {
     queuePreviewSourceLinePost();
   }

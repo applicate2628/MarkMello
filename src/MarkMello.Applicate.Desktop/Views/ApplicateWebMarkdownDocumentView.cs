@@ -269,6 +269,7 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
     private double _scrollTop;
     private double _scrollHeight;
     private double _clientHeight;
+    private RetainedReadingProgress? _lastReadingProgress;
     private bool _isUpdatingInputs;
     private int _intentionalReparentDepth;
     private MarkMello.Presentation.ViewModels.MainWindowViewModel? _mainWindowViewModel;
@@ -525,6 +526,30 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
 
     internal bool HasLoadedDocumentForSource(MarkdownSource? source)
         => _hasLoadedDocument && !_awaitingLayoutReady && Equals(Source, source);
+
+    internal bool TryRaiseRetainedReadingProgressForConsumerDebt(
+        MarkdownSource? source,
+        bool consumerHasReadingProgressDebt)
+    {
+        if (!consumerHasReadingProgressDebt
+            || !HasLoadedDocumentForSource(source)
+            || _lastReadingProgress is not { Progress: > 0 } retained
+            || retained.RenderId != _activeRevealRenderId
+            || !Equals(retained.Source, source))
+        {
+            return false;
+        }
+
+        ScrollStateChanged?.Invoke(
+            this,
+            new ApplicateWebDocumentScrollEventArgs(
+                retained.Progress,
+                retained.ScrollTop,
+                retained.ScrollHeight,
+                retained.ClientHeight,
+                retained.TopBlockIndex));
+        return true;
+    }
 
     // Re-emit DocumentRevealReady for a same-source no-op reload where the
     // document is already fully loaded AND painted (HasLoadedDocumentForSource is
@@ -4111,6 +4136,17 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
 
     private void HandleScrollMessage(JsonElement root)
     {
+        if (!_hasLoadedDocument
+            || _awaitingLayoutReady
+            || _activeRevealRenderId <= 0
+            || !root.TryGetProperty("renderId", out var renderIdProperty)
+            || renderIdProperty.ValueKind != JsonValueKind.Number
+            || !renderIdProperty.TryGetInt64(out var renderId)
+            || renderId != _activeRevealRenderId)
+        {
+            return;
+        }
+
         var scrollTop = ReadDouble(root, "scrollTop");
         var scrollHeight = ReadDouble(root, "scrollHeight");
         var clientHeight = ReadDouble(root, "clientHeight");
@@ -4136,10 +4172,35 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
             topBlockIndex = parsedTopBlock;
         }
 
+        if (progress > 0)
+        {
+            _lastReadingProgress = new RetainedReadingProgress(
+                renderId,
+                Source,
+                progress,
+                scrollTop,
+                scrollHeight,
+                clientHeight,
+                topBlockIndex);
+        }
+        else
+        {
+            _lastReadingProgress = null;
+        }
+
         ScrollStateChanged?.Invoke(
             this,
             new ApplicateWebDocumentScrollEventArgs(progress, scrollTop, scrollHeight, clientHeight, topBlockIndex));
     }
+
+    private sealed record RetainedReadingProgress(
+        long RenderId,
+        MarkdownSource? Source,
+        double Progress,
+        double ScrollTop,
+        double ScrollHeight,
+        double ClientHeight,
+        int? TopBlockIndex);
 
     private void HandleHeadingsUpdatedMessage(JsonElement root)
     {
@@ -5715,13 +5776,19 @@ public sealed class ApplicateWebMarkdownDocumentView : UserControl, IDisposable
             return -1;
         }
 
+        var memberIndex = ResolveCoreWebView2PostWebMessageAsJsonMemberIndex(interopType);
+        return memberIndex < 0 ? -1 : IUnknownVtableSlotCount + memberIndex;
+    }
+
+    private static int ResolveCoreWebView2PostWebMessageAsJsonMemberIndex(Type interopType)
+    {
         var methods = interopType.GetMethods();
         Array.Sort(methods, static (left, right) => left.MetadataToken.CompareTo(right.MetadataToken));
         for (var index = 0; index < methods.Length; index++)
         {
             if (methods[index].Name.Equals("PostWebMessageAsJson", StringComparison.Ordinal))
             {
-                return IUnknownVtableSlotCount + index;
+                return index;
             }
         }
 

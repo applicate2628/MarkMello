@@ -81,6 +81,7 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
     private double? _manualContentWidth;
     private double _lastViewModelContentWidth;
     private double _lastReadingProgress;
+    private MarkdownSource? _readingProgressDebtSource;
     private double? _pendingScrollRestoreProgress;
     private Stopwatch? _widthDragPerfStopwatch;
     private int _widthDragMoveEvents;
@@ -350,6 +351,7 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
             _manualContentWidth = null;
             _lastViewModelContentWidth = 0;
             _lastReadingProgress = 0;
+            _readingProgressDebtSource = null;
             _pendingScrollRestoreProgress = null;
             _webMinimapReservedWidth = 0;
             _column.MaxWidth = double.PositiveInfinity;
@@ -359,9 +361,18 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
         var documentChanged = !ReferenceEquals(_lastDocumentSource, _viewModel.Document);
         if (documentChanged)
         {
+            var previousDocument = _lastDocumentSource;
             _lastDocumentSource = _viewModel.Document;
             _webMinimapReservedWidth = 0;
             _lastReadingProgress = NormalizeReadingProgress(_viewModel.ReadingProgress);
+            if (_viewModel.Document is null && previousDocument is not null)
+            {
+                _readingProgressDebtSource = previousDocument;
+            }
+            else if (_viewModel.Document is not null && !Equals(_readingProgressDebtSource, _viewModel.Document))
+            {
+                _readingProgressDebtSource = null;
+            }
             // A document switch means any previously displayed failure view
             // is stale. Clear it so the failure overlay does not linger over
             // the new document's first paint.
@@ -493,6 +504,15 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
         _pendingScrollRestoreProgress = shouldRestoreScroll ? restoreProgress : null;
         var transactionGeneration = ApplicateModeTransactionContext.GetTransactionGeneration(_webSlot);
         _sharedHost.RequestRender(_viewModel.Document, request, transactionGeneration: transactionGeneration);
+
+        var hasReadingProgressDebt = HasReadingProgressDebt(
+            _readingProgressDebtSource,
+            _viewModel.Document,
+            _viewModel.ReadingProgress);
+        _sharedHost.View.TryRaiseRetainedReadingProgressForConsumerDebt(
+            _viewModel.Document,
+            consumerHasReadingProgressDebt: hasReadingProgressDebt);
+        _readingProgressDebtSource = null;
 
         // Consumer-owned debt pull (design work-items/active/2026-07-25-toc-
         // empty-on-open/design.md D1): this view's own DocumentHeadings
@@ -1169,6 +1189,14 @@ public sealed class ApplicateViewerView : UserControl, IDisposable
     // so this is a fail-closed choice, not a live defect being handled.
     internal static bool HasMinimapReservationDebt(double consumerReservedWidth)
         => !(consumerReservedWidth > 0);
+
+    internal static bool HasReadingProgressDebt(
+        MarkdownSource? debtSource,
+        MarkdownSource? requestedSource,
+        double currentProgress)
+        => debtSource is not null
+           && Equals(debtSource, requestedSource)
+           && !(currentProgress > 0);
 
     internal static double CalculateAvailableContentWidth(
         double boundsWidth,

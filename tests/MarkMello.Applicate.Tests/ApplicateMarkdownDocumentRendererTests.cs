@@ -723,6 +723,53 @@ public sealed class ApplicateMarkdownDocumentRendererTests
     // also pins the exit rule: "any non-blank line with fewer than four spaces of
     // indentation ends the code block immediately".
     [Fact]
+    public void RenderDoesNotExtractDisplayMathFromTopLevelIndentedCode()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("    $$\n    E = mc^2\n    $$\n");
+
+        Assert.Empty(document.Blocks.OfType<ApplicateMathBlock>());
+        var code = Assert.Single(document.Blocks.OfType<MarkdownCodeBlock>());
+        Assert.Contains("E = mc^2", code.Code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RenderDoesNotExtractDisplayMathFromListNestedIndentedCode()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("- item\n\n      $$\n      E = mc^2\n      $$\n");
+
+        Assert.Empty(document.Blocks.OfType<ApplicateMathBlock>());
+        var list = Assert.Single(document.Blocks.OfType<MarkdownListBlock>());
+        var code = Assert.Single(list.Items.SelectMany(item => item.Blocks).OfType<MarkdownCodeBlock>());
+        Assert.Contains("E = mc^2", code.Code, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RenderStillExtractsDisplayMathFromListContentColumn()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("- item\n\n  $$\n  E = mc^2\n  $$\n");
+
+        Assert.Single(document.Blocks.OfType<ApplicateMathBlock>());
+    }
+
+    [Fact]
+    public void RenderKeepsOverIndentedMarkerLikeTextAsCode()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("\n    - $x$\n");
+
+        Assert.Empty(document.Blocks.OfType<ApplicateMathBlock>());
+        var code = Assert.Single(document.Blocks.OfType<MarkdownCodeBlock>());
+        Assert.Contains("- $x$", code.Code, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RenderKeepsAnIndentedCodeBlockAtTheStartOfTheDocumentLiteral()
     {
         var renderer = new ApplicateMarkdownDocumentRenderer();

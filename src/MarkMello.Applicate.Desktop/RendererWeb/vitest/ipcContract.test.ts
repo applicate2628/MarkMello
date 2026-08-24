@@ -10,7 +10,9 @@ import {
   __testEmitHeadingsUpdatedForTesting,
   __testEmitLayoutReadyForTesting,
   __testEmitPerfMarkForTesting,
+  __testEmitCachedLayoutReadyForTesting,
   __testEmitScrollForTesting,
+  __testSetDocumentRenderIdForTesting,
   __testPrepareEditableTableCellsForTesting,
   __testWireTableCellEditingForTesting,
 } from "../src/renderer";
@@ -145,17 +147,31 @@ describe("renderer->host producer capture", () => {
   }
 
   it("scroll producer emits only declared fields (no topBlockOffsetPx spread leak)", () => {
-    const messages = capture(() => __testEmitScrollForTesting());
+    const messages = capture(() => __testEmitScrollForTesting(7));
     const scroll = messages.find((m) => m.type === "scroll");
     expect(scroll, "postScroll should emit a scroll message").toBeTruthy();
     expect(Object.keys(scroll as CapturedMessage).sort()).toEqual(
-      ["clientHeight", "scrollHeight", "scrollTop", "topBlockIndex", "type"],
+      ["clientHeight", "renderId", "scrollHeight", "scrollTop", "topBlockIndex", "type"],
     );
     assertNoViolations(messages);
   });
 
   it("layout-ready producer emits only declared fields", () => {
     assertNoViolations(capture(() => __testEmitLayoutReadyForTesting(7)));
+  });
+
+  it("cached layout-ready keeps captured A on both scroll and layout messages after mutable id advances to B", () => {
+    const messages = capture(() => {
+      __testSetDocumentRenderIdForTesting(42);
+      __testEmitCachedLayoutReadyForTesting(41);
+    });
+    const cachedParticipants = messages.filter((message) => message.type === "scroll" || message.type === "layout-ready");
+    expect(cachedParticipants).toHaveLength(2);
+    expect(cachedParticipants).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "scroll", renderId: 41 }),
+      expect.objectContaining({ type: "layout-ready", renderId: 41, cached: true }),
+    ]));
+    assertNoViolations(messages);
   });
 
   it("headings-updated producer emits only declared fields", () => {

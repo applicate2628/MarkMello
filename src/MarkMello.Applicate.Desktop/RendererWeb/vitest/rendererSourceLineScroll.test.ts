@@ -31,6 +31,8 @@ const makePreferences = (viewerChromeEnabled: boolean): ReadingPreferencesMessag
 describe("renderer source-line scroll sync", () => {
   let rafCallbacks: FrameRequestCallback[];
   let messages: unknown[];
+  let setRenderId: (renderId: number | null) => void;
+  let queueScroll: (renderId: number | null) => void;
 
   beforeEach(async () => {
     vi.resetModules();
@@ -77,7 +79,9 @@ describe("renderer source-line scroll sync", () => {
       webview: { postMessage: (message: unknown) => messages.push(message) }
     };
 
-    await import("../src/renderer");
+    const renderer = await import("../src/renderer");
+    setRenderId = renderer.__testSetDocumentRenderIdForTesting;
+    queueScroll = renderer.__testQueueScrollForTesting;
   });
 
   afterEach(() => {
@@ -142,5 +146,18 @@ describe("renderer source-line scroll sync", () => {
       type: "preview-source-line",
       sourceLine: 15,
     });
+  });
+
+  it("stamps a queued scroll with render A after the mutable renderer id advances to B", () => {
+    setRenderId(41);
+    messages.length = 0;
+
+    queueScroll(41);
+    setRenderId(42);
+    flushQueuedRafs();
+
+    const scroll = messages.find((message) =>
+      (message as { type?: string } | null)?.type === "scroll") as { renderId?: number } | undefined;
+    expect(scroll?.renderId).toBe(41);
   });
 });

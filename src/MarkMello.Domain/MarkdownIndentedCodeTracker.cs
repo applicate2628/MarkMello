@@ -20,42 +20,18 @@ namespace MarkMello.Domain;
 /// the two passes drift apart, and this predicate was already written twice
 /// once.</para>
 ///
-/// <para>The predicate is deliberately a STRICT SUBSET of what CommonMark calls
-/// indented code, because the two error directions are not symmetric. Covering
-/// FEWER lines than the spec leaves the EXISTING defect standing on the lines
-/// not covered — a leaked placeholder in the renderer, a destructive wrap-join
-/// in the document-health analyzer — no better than today, but no worse.
-/// Covering MORE lines eats real mathematics that renders correctly today: a
-/// four-space-indented continuation paragraph inside a list item is ordinary
-/// prose, and the formula corpus is full of it (a bullet list, a blank line,
-/// then '    $M_{\Gamma,p}[m,n]=\int_{\Gamma_{p}}…$ **(11)**'). Introducing NEW
-/// destruction is worse than leaving destruction that already happens, so every
-/// line this cannot prove is code is reported as NOT code.</para>
+/// <para>The tracker is a bounded CommonMark classifier, not a generic parser.
+/// It records list-item content columns, applies the code threshold four columns
+/// beyond the active content column, expands tabs at four-column stops, and
+/// preserves blank lines in an active code block. A line may enter code only at
+/// document start or after a blank line, so code never interrupts a paragraph.
+/// Valid list markers establish frames only when their paragraph-interruption
+/// rules permit it; malformed or over-indented marker-like text remains ordinary
+/// payload until the code threshold classifies it.</para>
 ///
-/// <para>Handled, per CommonMark 0.31.2 "Indented code blocks" and "Tabs":
-/// four or more COLUMNS of indentation, with a tab advancing to the next
-/// 4-column tab stop rather than counting as one character; entry only after a
-/// blank line or at the very start of the scanned text, because "an indented
-/// code block cannot interrupt a paragraph, so there must be a blank line
-/// between a paragraph and a following indented code block" — which is also
-/// what keeps a lazy continuation line safe, since a lazy line by definition
-/// has no blank line before it; exit on the first non-blank line with fewer
-/// than four columns, because "any non-blank line with fewer than four spaces
-/// of indentation ends the code block immediately"; blank lines held inside an
-/// already-open block, since they carry nothing to scan either way.</para>
-///
-/// <para>NOT handled, on purpose: indentation inside an open list item or block
-/// quote. The spec settles that ambiguity against reading it as code — "if
-/// there is any ambiguity between an interpretation of indentation as a code
-/// block and as indicating that material belongs to a list item, the list item
-/// interpretation takes precedence" — and honouring it exactly would mean
-/// re-deriving every open container's content column here, i.e. re-implementing
-/// CommonMark's container parser inside a line scanner. Instead a container
-/// marker latches this OFF until an unindented, non-marker line following a
-/// blank line proves the container closed (after a blank line, a column-0 line
-/// can be neither list content nor a lazy continuation, so the list is over).
-/// Cost: a genuine indented code block nested in a list still leaks. Benefit:
-/// list mathematics can never be swallowed.</para>
+/// <para>The R45 structural-boundary set is intentionally limited to ATX
+/// headings and block quotes. Other CommonMark leaf and container forms are not
+/// a guarantee of this tracker.</para>
 ///
 /// <para>Also not handled: a caller that consumes FENCED lines itself never
 /// offers them here, so "the previous line" can be stale across a fenced block.
@@ -82,10 +58,12 @@ public sealed class MarkdownIndentedCodeTracker
     private const int CodeIndentColumns = 4;
     private const int TabStopColumns = 4;
 
-    private bool _inCodeBlock;
+    private readonly List<ListFrame> _listFrames = [];
+
+    private int? _activeCodeThreshold;
     private bool _previousLineWasBlank;
     private bool _sawAnyLine;
-    private bool _containerOpen;
+    private bool _paragraphOpen;
 
     /// <summary>
     /// Advances the tracker by one line and reports whether THAT line is inside
@@ -94,52 +72,259 @@ public sealed class MarkdownIndentedCodeTracker
     /// </summary>
     public bool IsInsideCodeBlock(string line)
     {
-        if (IsBlank(line))
+        var prefix = AnalyzePrefix(line);
+        if (prefix.IsBlank)
         {
             _previousLineWasBlank = true;
+            _paragraphOpen = false;
             _sawAnyLine = true;
-            return _inCodeBlock;
+            return _activeCodeThreshold is not null;
         }
 
-        var indentColumns = MeasureIndentColumns(line);
-
-        if (_inCodeBlock && indentColumns < CodeIndentColumns)
+        if (_activeCodeThreshold is { } activeThreshold)
         {
-            _inCodeBlock = false;
+            if (prefix.IndentColumns >= activeThreshold)
+            {
+                FinishNonBlankLine();
+                return true;
+            }
+
+            _activeCodeThreshold = null;
         }
 
-        if (!_inCodeBlock)
+        if (TryFindStructuralBoundary(line, prefix, out var structuralBase))
         {
-            var opensListItem = OpensListItem(line);
+            RetireFramesDeeperThan(structuralBase);
+            _paragraphOpen = false;
+            FinishNonBlankLine();
+            return false;
+        }
 
-            if (_containerOpen && _previousLineWasBlank && indentColumns == 0 && !opensListItem)
+        var hasCandidate = TryFindListCandidate(line, prefix, out var candidate);
+        if (_paragraphOpen)
+        {
+            if (hasCandidate && candidate.CanInterruptParagraph)
             {
-                _containerOpen = false;
+                CommitListCandidate(candidate);
             }
 
-            if (opensListItem || OpensBlockQuote(line))
+            FinishNonBlankLine();
+            return false;
+        }
+
+        if (_previousLineWasBlank)
+        {
+            if (hasCandidate)
             {
-                _containerOpen = true;
+                RetireFramesDeeperThan(candidate.BaseColumn);
             }
-            else if (indentColumns >= CodeIndentColumns
-                && !_containerOpen
-                && (_previousLineWasBlank || !_sawAnyLine))
+            else
             {
-                _inCodeBlock = true;
+                RetireFramesForOutdent(prefix.IndentColumns);
             }
         }
 
+        var codeThreshold = _listFrames.Count == 0
+            ? CodeIndentColumns
+            : _listFrames[^1].ContentColumn + CodeIndentColumns;
+        if ((_previousLineWasBlank || !_sawAnyLine) && prefix.IndentColumns >= codeThreshold)
+        {
+            _activeCodeThreshold = codeThreshold;
+            FinishNonBlankLine();
+            return true;
+        }
+
+        if (hasCandidate)
+        {
+            CommitListCandidate(candidate);
+        }
+        else
+        {
+            _paragraphOpen = true;
+        }
+
+        FinishNonBlankLine();
+        return false;
+    }
+
+    private void FinishNonBlankLine()
+    {
         _previousLineWasBlank = false;
         _sawAnyLine = true;
-        return _inCodeBlock;
+    }
+
+    private bool TryFindStructuralBoundary(string line, LinePrefix prefix, out int baseColumn)
+    {
+        if (prefix.FirstContentIndex < line.Length
+            && line[prefix.FirstContentIndex] is ('#' or '>')
+            && TrySelectCandidateBase(prefix.IndentColumns, out baseColumn))
+        {
+            return IsAtxHeading(line, prefix.FirstContentIndex) || IsBlockQuote(line, prefix.FirstContentIndex);
+        }
+
+        baseColumn = 0;
+        return false;
+    }
+
+    private bool TryFindListCandidate(string line, LinePrefix prefix, out ListCandidate candidate)
+    {
+        if (prefix.FirstContentIndex < line.Length
+            && (line[prefix.FirstContentIndex] is '-' or '+' or '*' || char.IsAsciiDigit(line[prefix.FirstContentIndex]))
+            && TrySelectCandidateBase(prefix.IndentColumns, out var baseColumn))
+        {
+            return TryReadListMarker(line, prefix, baseColumn, out candidate);
+        }
+
+        candidate = default;
+        return false;
+    }
+
+    private bool TrySelectCandidateBase(int indentColumns, out int baseColumn)
+    {
+        for (var i = _listFrames.Count - 1; i >= 0; i--)
+        {
+            var frameColumn = _listFrames[i].ContentColumn;
+            if (indentColumns >= frameColumn && indentColumns - frameColumn < CodeIndentColumns)
+            {
+                baseColumn = frameColumn;
+                return true;
+            }
+        }
+
+        if (indentColumns < CodeIndentColumns)
+        {
+            baseColumn = 0;
+            return true;
+        }
+
+        baseColumn = 0;
+        return false;
+    }
+
+    private void RetireFramesForOutdent(int indentColumns)
+    {
+        while (_listFrames.Count > 0 && indentColumns < _listFrames[^1].ContentColumn)
+        {
+            _listFrames.RemoveAt(_listFrames.Count - 1);
+        }
+    }
+
+    private void RetireFramesDeeperThan(int baseColumn)
+    {
+        while (_listFrames.Count > 0 && _listFrames[^1].ContentColumn > baseColumn)
+        {
+            _listFrames.RemoveAt(_listFrames.Count - 1);
+        }
+    }
+
+    private void CommitListCandidate(ListCandidate candidate)
+    {
+        RetireFramesDeeperThan(candidate.BaseColumn);
+        _listFrames.Add(new ListFrame(candidate.ContentColumn));
+        _paragraphOpen = candidate.HasNonBlankContent;
+    }
+
+    private static bool TryReadListMarker(
+        string line,
+        LinePrefix prefix,
+        int baseColumn,
+        out ListCandidate candidate)
+    {
+        candidate = default;
+        var markerIndex = prefix.FirstContentIndex;
+        if (markerIndex >= line.Length)
+        {
+            return false;
+        }
+
+        var index = markerIndex;
+        var ordered = false;
+        var startNumber = 0;
+        if (line[index] is '-' or '+' or '*')
+        {
+            index++;
+        }
+        else
+        {
+            var digits = 0;
+            while (index + digits < line.Length && char.IsAsciiDigit(line[index + digits]))
+            {
+                digits++;
+            }
+
+            if (digits is 0 or > 9 || index + digits >= line.Length || line[index + digits] is not ('.' or ')'))
+            {
+                return false;
+            }
+
+            ordered = true;
+            startNumber = int.Parse(line.AsSpan(index, digits), System.Globalization.CultureInfo.InvariantCulture);
+            index += digits + 1;
+        }
+
+        if (index < line.Length && line[index] is not (' ' or '\t' or '\r' or '\n'))
+        {
+            return false;
+        }
+
+        var contentColumn = prefix.IndentColumns + (index - markerIndex);
+        var paddingColumns = 0;
+        while (index < line.Length && line[index] is ' ' or '\t')
+        {
+            paddingColumns += line[index] == '\t'
+                ? TabStopColumns - ((contentColumn + paddingColumns) % TabStopColumns)
+                : 1;
+            index++;
+        }
+
+        if (paddingColumns > CodeIndentColumns)
+        {
+            return false;
+        }
+
+        var hasNonBlankContent = index < line.Length && line[index] is not ('\r' or '\n');
+        candidate = new ListCandidate(
+            baseColumn,
+            contentColumn + (paddingColumns == 0 ? 1 : paddingColumns),
+            ordered,
+            startNumber,
+            hasNonBlankContent);
+        return true;
+    }
+
+    private static bool IsAtxHeading(string line, int markerIndex)
+    {
+        if (markerIndex >= line.Length || line[markerIndex] != '#')
+        {
+            return false;
+        }
+
+        var hashes = CountRun(line, markerIndex, '#');
+        return hashes <= 6 && IsMarkerFollower(line, markerIndex + hashes);
+    }
+
+    private static bool IsBlockQuote(string line, int markerIndex)
+        => markerIndex < line.Length && line[markerIndex] == '>';
+
+    private readonly record struct ListFrame(int ContentColumn);
+
+    private readonly record struct LinePrefix(bool IsBlank, int IndentColumns, int FirstContentIndex);
+
+    private readonly record struct ListCandidate(
+        int BaseColumn,
+        int ContentColumn,
+        bool IsOrdered,
+        int StartNumber,
+        bool HasNonBlankContent)
+    {
+        public bool CanInterruptParagraph => HasNonBlankContent && (!IsOrdered || StartNumber == 1);
     }
 
     /// <summary>
-    /// True when <paramref name="line"/> OPENS a block — a list item or a block
-    /// quote. Stateless, and deliberately the same two predicates this type uses
-    /// to latch itself off, exposed rather than copied: "does this line start a
-    /// new block" is one concept and a second spelling of it is how two callers
-    /// drift apart.
+    /// True when <paramref name="line"/> has a list-item or block-quote opener.
+    /// This stateless shape predicate is shared with the health analyzer's
+    /// wrap-join rule; it is deliberately separate from this tracker's
+    /// stateful, bounded CommonMark code classification.
     ///
     /// <para>The wrap-join in the document-health analyzer needs it for a rule
     /// this tracker does not itself enforce: a hard-wrapped inline span continues
@@ -150,11 +335,8 @@ public sealed class MarkdownIndentedCodeTracker
     /// the middle of the joined line and the renderer reads the result as
     /// something the author never wrote.</para>
     ///
-    /// <para>Inherits <see cref="OpensListItem"/>'s deliberate bias: a marker at
-    /// ANY indentation answers true, where CommonMark allows at most three
-    /// spaces. For both callers that bias only ever produces MORE refusals — a
-    /// line left unscanned here, a repair not offered there — and never a
-    /// rewrite.</para>
+    /// <para>The shape predicate remains deliberately conservative for its
+    /// wrap-join consumer; the list-frame classifier does not use it.</para>
     /// </summary>
     public static bool OpensBlock(string line)
         => OpensListItem(line) || OpensBlockQuote(line);
@@ -163,15 +345,9 @@ public sealed class MarkdownIndentedCodeTracker
     /// True when <paramref name="line"/> opens a LEAF block — an ATX heading, a
     /// setext heading underline, or a thematic break. Stateless.
     ///
-    /// <para>SEPARATE FROM <see cref="OpensBlock"/> ON PURPOSE, not folded into
-    /// it. A list item and a block quote open a CONTAINER that goes on to hold
-    /// indented content, which is the whole reason this type latches its code
-    /// detection off on them. None of the three shapes here opens a container: a
-    /// heading, an underline and a break hold nothing. One predicate covering
-    /// both would offer the container latch a set of lines that open no
-    /// container. The two concepts coincide only for the shapes
-    /// <see cref="OpensBlock"/> already covers, so a caller that means "does this
-    /// line start a new block" asks BOTH.</para>
+    /// <para>SEPARATE FROM <see cref="OpensBlock"/> ON PURPOSE. The health
+    /// analyzer's wrap-join needs to distinguish its container and leaf block
+    /// shapes, while the bounded tracker owns only its R45 code decision.</para>
     ///
     /// <para>The wrap-join in the document-health analyzer is such a caller, for
     /// the reason it already calls <see cref="OpensBlock"/>: the join strips only
@@ -273,24 +449,13 @@ public sealed class MarkdownIndentedCodeTracker
         return run;
     }
 
-    private static bool IsBlank(string line)
-    {
-        foreach (var character in line)
-        {
-            if (character is not (' ' or '\t' or '\r' or '\n'))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static int MeasureIndentColumns(string line)
+    private static LinePrefix AnalyzePrefix(string line)
     {
         var columns = 0;
-        foreach (var character in line)
+        var index = 0;
+        while (index < line.Length)
         {
+            var character = line[index];
             if (character == ' ')
             {
                 columns++;
@@ -299,18 +464,20 @@ public sealed class MarkdownIndentedCodeTracker
             {
                 columns += TabStopColumns - (columns % TabStopColumns);
             }
+            else if (character is '\r' or '\n')
+            {
+                index++;
+                continue;
+            }
             else
             {
-                break;
+                return new LinePrefix(IsBlank: false, columns, index);
             }
 
-            if (columns >= CodeIndentColumns)
-            {
-                break;
-            }
+            index++;
         }
 
-        return columns;
+        return new LinePrefix(IsBlank: true, columns, line.Length);
     }
 
     private static bool OpensBlockQuote(string line)
@@ -320,19 +487,10 @@ public sealed class MarkdownIndentedCodeTracker
     }
 
     /// <summary>
-    /// True when the line could open a list item. Checks the marker shape at ANY
-    /// indentation (CommonMark allows at most three spaces) and does not try to
-    /// tell a bullet from a thematic break ('- - -') or from a marker nested
-    /// deeper than any list actually open, so it over-answers true by design.
-    ///
-    /// <para>What over-answering COSTS depends on the consumer, and only one of
-    /// the two directions is unconditionally safe. Through
-    /// <see cref="OpensBlock"/> it is: more lines refused as continuations, and a
-    /// refusal only withholds a repair, never rewrites anything. Through the
-    /// container latch it leaves a line reported as NOT code, which is benign in
-    /// the renderer and DESTRUCTIVE in the document-health analyzer — see the
-    /// type remarks. It is accepted there only because the opposite direction
-    /// swallows real mathematics that renders correctly today.</para>
+    /// True when the line has a list-item marker shape for
+    /// <see cref="OpensBlock"/>'s conservative wrap-join predicate. The stateful
+    /// R45 classifier uses <see cref="TryReadListMarker"/> instead, because it
+    /// must also account for content columns and paragraph interruption.
     /// </summary>
     private static bool OpensListItem(string line)
     {

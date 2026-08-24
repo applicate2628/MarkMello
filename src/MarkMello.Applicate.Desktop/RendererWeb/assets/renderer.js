@@ -1326,12 +1326,14 @@
   // RendererWeb/src/scrollCoalescer.ts
   function createScrollCoalescer(deps) {
     let pending = false;
-    return function queuePostScroll2() {
+    let pendingRenderId = null;
+    return function queuePostScroll2(renderId) {
+      pendingRenderId = renderId;
       if (pending) return;
       pending = true;
       deps.schedule(() => {
         pending = false;
-        deps.postScroll();
+        deps.postScroll(pendingRenderId);
       });
     };
   }
@@ -3529,17 +3531,18 @@
       root.scrollTop + root.clientHeight
     );
   }
-  function postScroll(suppressed = false) {
+  function postScrollMessage(renderId, scrollTop, scrollHeight, clientHeight, topBlockIndex) {
+    const stampedRenderId = renderId ?? 0;
+    if (!Number.isFinite(stampedRenderId)) {
+      return;
+    }
+    postHostMessage({ type: "scroll", scrollTop, scrollHeight, clientHeight, topBlockIndex, renderId: stampedRenderId });
+  }
+  function postScroll(renderId = currentDocumentRenderId, suppressed = false) {
     if (suppressed) {
       minimapDragSuppressedScrollFrames++;
       const draggedScrollState = getScrollState();
-      postHostMessage({
-        type: "scroll",
-        scrollTop: draggedScrollState.scrollTop,
-        scrollHeight: draggedScrollState.scrollHeight,
-        clientHeight: draggedScrollState.clientHeight,
-        topBlockIndex: lastKnownLayoutState?.topBlockIndex ?? null
-      });
+      postScrollMessage(renderId, draggedScrollState.scrollTop, draggedScrollState.scrollHeight, draggedScrollState.clientHeight, lastKnownLayoutState?.topBlockIndex ?? null);
       return null;
     }
     const scrollState = getScrollState();
@@ -3550,13 +3553,7 @@
     const layoutState = { ...scrollState, topBlockIndex, topBlockOffsetPx };
     lastKnownLayoutState = layoutState;
     recordScrollIpc();
-    postHostMessage({
-      type: "scroll",
-      scrollTop: layoutState.scrollTop,
-      scrollHeight: layoutState.scrollHeight,
-      clientHeight: layoutState.clientHeight,
-      topBlockIndex: layoutState.topBlockIndex
-    });
+    postScrollMessage(renderId, layoutState.scrollTop, layoutState.scrollHeight, layoutState.clientHeight, layoutState.topBlockIndex);
     if (minimapDragFinalFlushPending) {
       minimapDragFinalFlushPending = false;
       emitMinimapDragSuppressPerfMark("mm-minimap-drag-suppress-end", {
@@ -3660,13 +3657,7 @@
       const topBlockIndex = findTopVisibleBlockIndex();
       lastKnownLayoutState = { ...scrollState, topBlockIndex, topBlockOffsetPx: topBlockOffsetForIndex(topBlockIndex, scrollState.scrollTop) };
       recordScrollIpc();
-      postHostMessage({
-        type: "scroll",
-        scrollTop: scrollState.scrollTop,
-        scrollHeight: scrollState.scrollHeight,
-        clientHeight: scrollState.clientHeight,
-        topBlockIndex
-      });
+      postScrollMessage(renderId, scrollState.scrollTop, scrollState.scrollHeight, scrollState.clientHeight, topBlockIndex);
       postHostMessage({
         type: "layout-ready",
         scrollTop: scrollState.scrollTop,
@@ -3684,7 +3675,8 @@
       throw error;
     }
   }
-  function postCachedLayoutReady() {
+  function postCachedLayoutReady(renderId) {
+    const capturedRenderId = renderId ?? 0;
     const cachedLayoutState = restoredCachedLayoutState;
     restoredCachedLayoutState = null;
     let layoutState;
@@ -3697,15 +3689,9 @@
     }
     lastKnownLayoutState = { ...layoutState };
     recordScrollIpc();
-    postHostMessage({
-      type: "scroll",
-      scrollTop: layoutState.scrollTop,
-      scrollHeight: layoutState.scrollHeight,
-      clientHeight: layoutState.clientHeight,
-      topBlockIndex: layoutState.topBlockIndex
-    });
+    postScrollMessage(capturedRenderId, layoutState.scrollTop, layoutState.scrollHeight, layoutState.clientHeight, layoutState.topBlockIndex);
     postPerfMark("mm-restore-layout-ready-pre-post", {
-      renderId: currentDocumentRenderId,
+      renderId: capturedRenderId,
       cachedState: cachedLayoutState !== null,
       t: perfMarkTime()
     });
@@ -3715,16 +3701,16 @@
       scrollHeight: layoutState.scrollHeight,
       clientHeight: layoutState.clientHeight,
       cached: true,
-      renderId: currentDocumentRenderId
+      renderId: capturedRenderId
     });
     rebuildPendingCachedActiveHeadingObserver();
     postPerfMark("mm-layout-ready", { cached: true });
     flushPostLayoutReadyWork();
     if (cachedLayoutState !== null) {
-      queueCachedGeometryRefresh(cachedLayoutState.topBlockIndex);
+      queueCachedGeometryRefresh(cachedLayoutState.topBlockIndex, renderId);
     }
   }
-  function queueCachedGeometryRefresh(_previousTopBlockIndex) {
+  function queueCachedGeometryRefresh(_previousTopBlockIndex, renderId) {
     const cacheKey = currentDocumentCacheKey;
     window.clearTimeout(cachedGeometryRefreshTimer);
     cachedGeometryRefreshTimer = window.setTimeout(() => {
@@ -3737,13 +3723,7 @@
       const layoutState = { ...scrollState, topBlockIndex: freshTopBlockIndex, topBlockOffsetPx: topBlockOffsetForIndex(freshTopBlockIndex, scrollState.scrollTop) };
       lastKnownLayoutState = { ...layoutState };
       recordScrollIpc();
-      postHostMessage({
-        type: "scroll",
-        scrollTop: layoutState.scrollTop,
-        scrollHeight: layoutState.scrollHeight,
-        clientHeight: layoutState.clientHeight,
-        topBlockIndex: layoutState.topBlockIndex
-      });
+      postScrollMessage(renderId, layoutState.scrollTop, layoutState.scrollHeight, layoutState.clientHeight, layoutState.topBlockIndex);
     }, 180);
   }
   function flushPostLayoutReadyWork() {
@@ -4188,9 +4168,8 @@
     };
   }
   var UNREALIZED_BLOCK_SELECTOR = "body > main.mm-document > *:not(.mm-warmed)";
-  var DOCUMENT_ROOT_SELECTOR = "body > main.mm-document";
   function isDocumentExtentUnrealized() {
-    const documentRoot = document.querySelector(DOCUMENT_ROOT_SELECTOR);
+    const documentRoot = document.querySelector(LIVE_DOCUMENT_ROOT_SELECTOR);
     if (documentRoot === null || documentRoot.firstElementChild === null) {
       return true;
     }
@@ -4790,8 +4769,17 @@
   function __testMirrorRenderedMermaidIntoMinimapCloneForTesting() {
     mirrorRenderedMermaidIntoMinimapClone();
   }
-  function __testEmitScrollForTesting() {
-    postScroll(false);
+  function __testEmitScrollForTesting(renderId = currentDocumentRenderId) {
+    postScroll(renderId, false);
+  }
+  function __testSetDocumentRenderIdForTesting(renderId) {
+    currentDocumentRenderId = renderId;
+  }
+  function __testQueueScrollForTesting(renderId) {
+    queuePostScroll(renderId);
+  }
+  function __testEmitCachedLayoutReadyForTesting(renderId) {
+    postCachedLayoutReady(renderId);
   }
   function __testEmitLayoutReadyForTesting(renderId = null) {
     postLayoutReady(renderId);
@@ -5017,7 +5005,7 @@
     }
     if (wasPanning) {
       minimapDragFinalFlushPending = true;
-      queuePostScroll();
+      queuePostScroll(currentDocumentRenderId);
       if (shouldQueuePreviewSourceLinePost(viewerChromeEnabled)) {
         queuePreviewSourceLinePost();
       }
@@ -5857,7 +5845,7 @@
           renderId: renderId ?? currentDocumentRenderId,
           t: perfMarkTime()
         });
-        postCachedLayoutReady();
+        postCachedLayoutReady(renderId);
         postPostReadyEnhancementsComplete(renderId, hasMermaid, hasHljs, false);
         armDocumentWarmupAfterFirstPaint(renderId);
         scheduleCachedMermaidResume(hasMermaid);
@@ -6468,14 +6456,14 @@
     const basePaddingX = readRootPixelVariable("--mm-document-base-padding-x", 72);
     const readingContentWidth = Math.max(1, readingColumnWidth - 2 * basePaddingX);
     const globalScale = computeGlobalPrintScale(printableWidthCssPx, readingColumnWidth);
-    const main = document.querySelector("body > main.mm-document");
+    const main = document.querySelector(LIVE_DOCUMENT_ROOT_SELECTOR);
     if (main) {
       main.style.setProperty(PRINT_DOC_SCALE_VAR, `${globalScale}`);
     }
     applyPrintFit(document, readingContentWidth);
   }
   function clearPrintScaleToFit() {
-    const main = document.querySelector("body > main.mm-document");
+    const main = document.querySelector(LIVE_DOCUMENT_ROOT_SELECTOR);
     if (main) {
       main.style.removeProperty(PRINT_DOC_SCALE_VAR);
     }
@@ -6552,7 +6540,7 @@
       mathCount: document.querySelectorAll("[data-tex]").length
     });
     shellReadyPosted = true;
-    postScroll();
+    postScroll(currentDocumentRenderId);
     const documentElement = document.querySelector(".mm-document");
     if (documentElement) {
       const resizeObserver = new ResizeObserver(() => {
@@ -6563,7 +6551,8 @@
         queueMinimapRefreshAfterLayoutSettles();
         scheduleResizeReactions();
         invalidateSourceLineAnchors();
-        window.requestAnimationFrame(() => postScroll(isMinimapPanningDrag()));
+        const renderId = currentDocumentRenderId;
+        window.requestAnimationFrame(() => postScroll(renderId, isMinimapPanningDrag()));
       });
       resizeObserver.observe(documentElement);
       resizeObserver.observe(document.body);
@@ -6574,8 +6563,8 @@
     }).catch(() => void 0);
   });
   var queuePostScroll = createScrollCoalescer({
-    postScroll: () => {
-      const layoutState = postScroll(isMinimapPanningDrag());
+    postScroll: (renderId) => {
+      const layoutState = postScroll(renderId, isMinimapPanningDrag());
       if (layoutState !== null) {
         queueMinimapViewportUpdate(layoutState);
       }
@@ -6585,7 +6574,7 @@
     }
   });
   document.addEventListener("scroll", () => {
-    queuePostScroll();
+    queuePostScroll(currentDocumentRenderId);
     if (shouldQueuePreviewSourceLinePost(viewerChromeEnabled)) {
       queuePreviewSourceLinePost();
     }

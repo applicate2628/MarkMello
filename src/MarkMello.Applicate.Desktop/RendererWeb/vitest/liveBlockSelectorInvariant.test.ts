@@ -34,6 +34,12 @@ const RENDERER_SOURCES = [
   "RendererWeb/src/mathRenderInit.ts",
 ] as const;
 
+const LIVE_DOCUMENT_ROOT_CSS_SELECTORS = [
+  "  body > main.mm-document {",
+  "body > main.mm-document > * {",
+  "body > main.mm-document > .mm-warmed {",
+] as const;
+
 // The load-bearing fragment of a block-index selector: the attribute test plus
 // any exclusion bound directly to it. Matching this rather than the whole source
 // line keeps the guard stable under reformatting while still failing the moment
@@ -55,7 +61,35 @@ function blockIndexSelectorsIn(file: string): string[] {
   return Array.from(source.matchAll(BLOCK_INDEX_SELECTOR), (match) => match[0]);
 }
 
+function exactLiveDocumentRootLiteralOccurrences(source: string): number {
+  return Array.from(source.matchAll(/"body > main\.mm-document"/g)).length;
+}
+
+function occurrencesOf(source: string, text: string): number {
+  return source.split(text).length - 1;
+}
+
 describe("live-block selector invariant", () => {
+  it("keeps the live document root owned once while its four consumers import it", () => {
+    const ownerSource = codeOnly(readFileSync("RendererWeb/src/topVisibleBlockIndex.ts", "utf8"));
+    const rendererSource = codeOnly(readFileSync("RendererWeb/src/renderer.ts", "utf8"));
+    const mermaidSurfaceSource = codeOnly(readFileSync("RendererWeb/src/mermaidSurface.ts", "utf8"));
+
+    expect(exactLiveDocumentRootLiteralOccurrences(ownerSource)).toBe(1);
+    expect(exactLiveDocumentRootLiteralOccurrences(rendererSource)).toBe(0);
+    expect(exactLiveDocumentRootLiteralOccurrences(mermaidSurfaceSource)).toBe(0);
+    expect(occurrencesOf(rendererSource, "LIVE_DOCUMENT_ROOT_SELECTOR")).toBe(4);
+    expect(occurrencesOf(mermaidSurfaceSource, "LIVE_DOCUMENT_ROOT_SELECTOR")).toBe(2);
+  });
+
+  it("keeps the stylesheet's separate live-root selectors byte-identical", () => {
+    const css = readFileSync("RendererWeb/assets/renderer.css", "utf8");
+
+    expect(css.split("\n").filter((line) => line.includes("body > main.mm-document"))).toEqual(
+      LIVE_DOCUMENT_ROOT_CSS_SELECTORS,
+    );
+  });
+
   // Every `data-mm-block-index` selector in the renderer, in source order, with
   // its exclusion decision. A new selector, a deleted one, or a flipped exclusion
   // all fail here. When that happens, decide deliberately which list the new

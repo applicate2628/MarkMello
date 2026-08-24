@@ -1,6 +1,10 @@
 using System;
 using System.IO;
+using System.Reflection;
+using System.Reflection.Emit;
+using Avalonia.Controls;
 using MarkMello.Applicate.Desktop.Rendering;
+using MarkMello.Applicate.Desktop.Views;
 using Xunit;
 
 namespace MarkMello.Applicate.Tests;
@@ -88,6 +92,36 @@ public sealed class ApplicateWebHostMessagingTests
         Assert.Contains("CoreWebView2PostWebMessageAsJsonDelegate", source, StringComparison.Ordinal);
         Assert.DoesNotContain("GetTypedObjectForIUnknown", source, StringComparison.Ordinal);
         Assert.Contains("IWindowsWebView2PlatformHandle", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NativePostInteropContractPinsTheCurrentMemberAndVtableSlots()
+    {
+        const int expectedMemberIndex = 29;
+        const int iUnknownVtableSlotCount = 3;
+        const int expectedVtableSlot = 32;
+        var viewType = typeof(ApplicateWebMarkdownDocumentView);
+        var resolveMemberIndex = viewType.GetMethod(
+            "ResolveCoreWebView2PostWebMessageAsJsonMemberIndex",
+            BindingFlags.NonPublic | BindingFlags.Static,
+            binder: null,
+            types: [typeof(Type)],
+            modifiers: null);
+
+        Assert.NotNull(resolveMemberIndex);
+
+        var installedInteropType = typeof(NativeWebView).Assembly.GetType("Avalonia.Controls.Win.WebView2.Interop.ICoreWebView2");
+        Assert.NotNull(installedInteropType);
+        Assert.Equal(expectedMemberIndex, ResolveInteropMemberIndex(resolveMemberIndex!, installedInteropType!));
+        Assert.Equal(
+            expectedVtableSlot,
+            iUnknownVtableSlotCount + ResolveInteropMemberIndex(resolveMemberIndex!, installedInteropType!));
+
+        var declarationWithAnAdditionalMethodBeforeTheTarget = CreateCoreWebView2InteropFixture(addMethodBeforeTarget: true);
+        Assert.Equal(expectedMemberIndex + 1, ResolveInteropMemberIndex(resolveMemberIndex!, declarationWithAnAdditionalMethodBeforeTheTarget));
+        Assert.Equal(
+            expectedVtableSlot + 1,
+            iUnknownVtableSlotCount + ResolveInteropMemberIndex(resolveMemberIndex!, declarationWithAnAdditionalMethodBeforeTheTarget));
     }
 
     [Fact]
@@ -645,6 +679,41 @@ public sealed class ApplicateWebHostMessagingTests
         Assert.True(start >= 0, $"{marker} should exist.");
         return source[start..];
     }
+
+    private static int ResolveInteropMemberIndex(MethodInfo resolver, Type interopType)
+        => Assert.IsType<int>(resolver.Invoke(null, [interopType]));
+
+    private static Type CreateCoreWebView2InteropFixture(bool addMethodBeforeTarget)
+    {
+        var assembly = AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName($"CoreWebView2InteropFixture{Guid.NewGuid():N}"),
+            AssemblyBuilderAccess.Run);
+        var module = assembly.DefineDynamicModule("main");
+        var interfaceType = module.DefineType(
+            "ICoreWebView2Fixture",
+            TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+
+        for (var index = 0; index < 29; index++)
+        {
+            DefineInterfaceMethod(interfaceType, $"Member{index}");
+        }
+
+        if (addMethodBeforeTarget)
+        {
+            DefineInterfaceMethod(interfaceType, "InsertedBeforePostWebMessageAsJson");
+        }
+
+        DefineInterfaceMethod(interfaceType, "PostWebMessageAsJson");
+        return interfaceType.CreateTypeInfo()!.AsType();
+    }
+
+    private static void DefineInterfaceMethod(TypeBuilder interfaceType, string name)
+        => interfaceType.DefineMethod(
+            name,
+            MethodAttributes.Public | MethodAttributes.Abstract | MethodAttributes.Virtual | MethodAttributes.NewSlot,
+            CallingConventions.HasThis,
+            typeof(void),
+            Type.EmptyTypes);
 
     private static string ExtractMethodBody(string source, string signature)
     {

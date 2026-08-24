@@ -631,6 +631,9 @@
       "topBlockIndex": {
         "kind": "number",
         "nullable": true
+      },
+      "renderId": {
+        "kind": "number"
       }
     },
     "viewer-interaction": {

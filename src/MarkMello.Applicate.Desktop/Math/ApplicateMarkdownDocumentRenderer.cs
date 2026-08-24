@@ -741,6 +741,7 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
         var inMath = false;
         var inFence = false;
         var fenceMarker = string.Empty;
+        var indentedCode = new MarkdownIndentedCodeTracker();
         int? textStartLine = null;
         var mathStartLine = 0;
         var currentLine = 0;
@@ -754,6 +755,24 @@ public sealed class ApplicateMarkdownDocumentRenderer : IMarkdownDocumentRendere
             {
                 textStartLine ??= lineNumber;
                 text.Append(line);
+                continue;
+            }
+
+            // Display-math splitting happens before Markdig has typed indented
+            // code blocks. Preserve every code-classified line byte-for-byte so
+            // dollar delimiters in source examples never become Applicate math.
+            if (!inFence && indentedCode.IsInsideCodeBlock(line))
+            {
+                if (inMath)
+                {
+                    math.Append(line);
+                }
+                else
+                {
+                    textStartLine ??= lineNumber;
+                    text.Append(line);
+                }
+
                 continue;
             }
 

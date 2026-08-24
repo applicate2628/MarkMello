@@ -606,6 +606,19 @@ public sealed class MarkdownMathHealthAnalyzerTests
         Assert.Equal(text, ApplyAll(result));
     }
 
+    [Theory]
+    [InlineData("- item\n\n      \\[ x \\]\n")]
+    [InlineData("- item\n# heading\n\n    \\[ x \\]\n")]
+    [InlineData("paragraph\nordinary lazy continuation\n2. lazy ordered\n\n    \\[ x \\]\n")]
+    [InlineData("- item\n> quote\n\noutside\n\n    \\[ x \\]\n")]
+    public void R45CodeOutcomesDoNotOfferLatexDisplayRepairs(string text)
+    {
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Equal(text, ApplyAll(result));
+    }
+
     [Fact]
     public void FourSpaceIndentedWrappedMathInsideAListItemIsStillDetected()
     {

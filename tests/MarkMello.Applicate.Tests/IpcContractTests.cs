@@ -773,8 +773,10 @@ public sealed class IpcContractTests
 
         RunOnView(view =>
         {
+            SetPrivateField(view, "_hasLoadedDocument", true);
+            SetPrivateField(view, "_activeRevealRenderId", 1L);
             AssertInbound(view, "scroll", renderer,
-                new() { ["type"] = "scroll", ["scrollTop"] = 10, ["scrollHeight"] = 1000, ["clientHeight"] = 500, ["topBlockIndex"] = 2 },
+                new() { ["type"] = "scroll", ["scrollTop"] = 10, ["scrollHeight"] = 1000, ["clientHeight"] = 500, ["topBlockIndex"] = 2, ["renderId"] = 1 },
                 handler => view.ScrollStateChanged += (_, _) => handler());
 
             AssertInbound(view, "headings-updated", renderer,
@@ -812,6 +814,90 @@ public sealed class IpcContractTests
             AssertInbound(view, "table-cell-edit", renderer,
                 new() { ["type"] = "table-cell-edit", ["line"] = 12, ["cellIndex"] = 3, ["text"] = "plain", ["key"] = null, ["raw"] = false, ["renderId"] = null },
                 handler => view.TableCellEditRequested += (_, _) => handler());
+        });
+    }
+
+    [Fact]
+    public void ScrollIngressRejectsMissingAndStaleRenderIdsBeforeGeometryMutation()
+    {
+        RunOnView(view =>
+        {
+            SetPrivateField(view, "_hasLoadedDocument", true);
+            SetPrivateField(view, "_activeRevealRenderId", 7L);
+            SetPrivateField(view, "_scrollTop", 123d);
+            var events = 0;
+            view.ScrollStateChanged += (_, _) => events++;
+
+            view.HandleWebMessageBody(@"{""type"":""scroll"",""scrollTop"":10,""scrollHeight"":1000,""clientHeight"":500,""topBlockIndex"":2}");
+            view.HandleWebMessageBody(@"{""type"":""scroll"",""scrollTop"":20,""scrollHeight"":1000,""clientHeight"":500,""topBlockIndex"":2,""renderId"":6}");
+
+            Assert.Equal(123d, GetPrivateField<double>(view, "_scrollTop"));
+            Assert.Equal(0, events);
+        });
+    }
+
+    [Fact]
+    public void StaleCachedLayoutReadyRejectsItsNestedScrollBeforeGeometryMutation()
+    {
+        RunOnView(view =>
+        {
+            SetPrivateField(view, "_hasLoadedDocument", true);
+            SetPrivateField(view, "_activeRevealRenderId", 7L);
+            SetPrivateField(view, "_scrollTop", 123d);
+            SetPrivateField(view, "_hasLayoutReady", false);
+
+            view.HandleWebMessageBody(@"{""type"":""layout-ready"",""scrollTop"":20,""scrollHeight"":1000,""clientHeight"":500,""cached"":true,""renderId"":6}");
+
+            Assert.Equal(123d, GetPrivateField<double>(view, "_scrollTop"));
+            Assert.False(GetPrivateField<bool>(view, "_hasLayoutReady"));
+        });
+    }
+
+    [Fact]
+    public void AcceptedZeroScrollInvalidatesThePriorPositiveRetainedProgress()
+    {
+        RunOnView(view =>
+        {
+            SetPrivateField(view, "_hasLoadedDocument", true);
+            SetPrivateField(view, "_activeRevealRenderId", 7L);
+            view.HandleWebMessageBody(@"{""type"":""scroll"",""scrollTop"":250,""scrollHeight"":1000,""clientHeight"":500,""topBlockIndex"":2,""renderId"":7}");
+            view.HandleWebMessageBody(@"{""type"":""scroll"",""scrollTop"":0,""scrollHeight"":1000,""clientHeight"":500,""topBlockIndex"":0,""renderId"":7}");
+
+            Assert.False(view.TryRaiseRetainedReadingProgressForConsumerDebt(null, consumerHasReadingProgressDebt: true));
+        });
+    }
+
+    [Fact]
+    public void RetainedProgressUsesExactSourceEqualityAndTheViewerDebtPredicateRestoresOnlyOnce()
+    {
+        RunOnView(view =>
+        {
+            var source = new MarkdownSource("same.md", "same.md", "# same");
+            var valueEqualSource = new MarkdownSource("same.md", "same.md", "# same");
+            var differentSource = new MarkdownSource("other.md", "other.md", "# same");
+            view.Source = source;
+            SetPrivateField(view, "_hasLoadedDocument", true);
+            SetPrivateField(view, "_activeRevealRenderId", 7L);
+            view.HandleWebMessageBody(@"{""type"":""scroll"",""scrollTop"":250,""scrollHeight"":1000,""clientHeight"":500,""topBlockIndex"":2,""renderId"":7}");
+
+            Assert.True(ApplicateViewerView.HasReadingProgressDebt(source, valueEqualSource, 0));
+            Assert.False(ApplicateViewerView.HasReadingProgressDebt(source, valueEqualSource, 25));
+            Assert.False(ApplicateViewerView.HasReadingProgressDebt(source, differentSource, 0));
+            SetPrivateField(view, "_hasLoadedDocument", false);
+            Assert.False(view.TryRaiseRetainedReadingProgressForConsumerDebt(valueEqualSource, consumerHasReadingProgressDebt: true));
+            SetPrivateField(view, "_hasLoadedDocument", true);
+
+            var restored = 0;
+            view.ScrollStateChanged += (_, args) =>
+            {
+                if (args.ProgressPercent > 0)
+                {
+                    restored++;
+                }
+            };
+            Assert.True(view.TryRaiseRetainedReadingProgressForConsumerDebt(valueEqualSource, consumerHasReadingProgressDebt: true));
+            Assert.False(view.TryRaiseRetainedReadingProgressForConsumerDebt(valueEqualSource, consumerHasReadingProgressDebt: false));
+            Assert.Equal(1, restored);
         });
     }
 
@@ -1472,6 +1558,20 @@ public sealed class IpcContractTests
         }
 
         return buffer.ToString();
+    }
+
+    private static void SetPrivateField<T>(ApplicateWebMarkdownDocumentView view, string name, T value)
+    {
+        var field = typeof(ApplicateWebMarkdownDocumentView).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        field!.SetValue(view, value);
+    }
+
+    private static T GetPrivateField<T>(ApplicateWebMarkdownDocumentView view, string name)
+    {
+        var field = typeof(ApplicateWebMarkdownDocumentView).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        return Assert.IsType<T>(field!.GetValue(view));
     }
 
     private static JsonElement Serialize(object message)

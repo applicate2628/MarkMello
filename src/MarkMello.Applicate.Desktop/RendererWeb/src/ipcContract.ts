@@ -66,7 +66,7 @@ export type RendererMessage =
   | { type: "table-cell-edit"; line: number; cellIndex: number; text: string; key: string | null; raw: boolean; renderId: number | null }
   | { type: "minimap-state"; visible: boolean; reservedWidth: number }
   | { type: "minimap-settled"; transactionGeneration: number; visible: boolean; reservedWidth: number }
-  | { type: "scroll"; scrollTop: number; scrollHeight: number; clientHeight: number; topBlockIndex: number | null }
+  | { type: "scroll"; scrollTop: number; scrollHeight: number; clientHeight: number; topBlockIndex: number | null; renderId: number }
   | { type: "viewer-interaction" }
   | { type: "wheel"; deltaY: number; deltaMode: number }
   | { type: "width-drag"; phase: "start" | "move" | "end"; deltaX: number }
@@ -256,7 +256,7 @@ export const RENDERER_MESSAGE_SHAPES = {
   "table-cell-edit": { type: STR, line: NUM, cellIndex: NUM, text: STR, key: { kind: "string", nullable: true }, raw: BOOL_OPT, renderId: { kind: "number", nullable: true } },
   "minimap-state": { type: STR, visible: BOOL, reservedWidth: NUM },
   "minimap-settled": { type: STR, transactionGeneration: NUM, visible: BOOL, reservedWidth: NUM },
-  "scroll": { type: STR, scrollTop: NUM, scrollHeight: NUM, clientHeight: NUM, topBlockIndex: { kind: "number", nullable: true } },
+  "scroll": { type: STR, scrollTop: NUM, scrollHeight: NUM, clientHeight: NUM, topBlockIndex: { kind: "number", nullable: true }, renderId: NUM },
   "viewer-interaction": { type: STR },
   "wheel": { type: STR, deltaY: NUM, deltaMode: NUM },
   "width-drag": { type: STR, phase: { kind: "string", variants: ["start", "move", "end"] }, deltaX: NUM },
