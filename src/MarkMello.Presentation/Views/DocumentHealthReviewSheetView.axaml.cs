@@ -1,11 +1,14 @@
 using System.ComponentModel;
 using System.Linq;
 using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
 using Avalonia.VisualTree;
+using MarkMello.Presentation.Accessibility;
 using MarkMello.Presentation.ViewModels;
 
 namespace MarkMello.Presentation.Views;
@@ -32,6 +35,8 @@ namespace MarkMello.Presentation.Views;
 /// </summary>
 public partial class DocumentHealthReviewSheetView : UserControl
 {
+    private const string AccessibilityActivityId = "markmello.document-health.review-sheet";
+
     private MainWindowViewModel? _viewModel;
 
     /// <summary>
@@ -48,9 +53,28 @@ public partial class DocumentHealthReviewSheetView : UserControl
     /// </summary>
     private bool _focusMovePending;
 
+    private LiveRegionAnnouncementGate _liveRegionAnnouncementGate;
+
     public DocumentHealthReviewSheetView()
     {
         InitializeComponent();
+        _liveRegionAnnouncementGate = new LiveRegionAnnouncementGate(this);
+    }
+
+    public void SetAccessibilityAnnouncementSink(
+        IAccessibilityAnnouncementSink? sink,
+        Action<AccessibilityAnnouncementFailure>? failureObserver = null)
+    {
+        _liveRegionAnnouncementGate.ClearSilently();
+        _liveRegionAnnouncementGate = new LiveRegionAnnouncementGate(
+            this,
+            sink,
+            AccessibilityActivityId,
+            failureObserver);
+        if (sink is not null)
+        {
+            SynchronizeVisibleLiveRegionAnnouncement();
+        }
     }
 
     private void InitializeComponent() => AvaloniaXamlLoader.Load(this);
@@ -81,6 +105,7 @@ public partial class DocumentHealthReviewSheetView : UserControl
     {
         if (ReferenceEquals(_viewModel, viewModel))
         {
+            SynchronizeVisibleLiveRegionAnnouncement();
             return;
         }
 
@@ -89,12 +114,15 @@ public partial class DocumentHealthReviewSheetView : UserControl
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         }
 
+        ClearLiveRegionAnnouncement();
         _viewModel = viewModel;
 
         if (_viewModel is not null)
         {
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         }
+
+        SynchronizeVisibleLiveRegionAnnouncement();
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -102,8 +130,21 @@ public partial class DocumentHealthReviewSheetView : UserControl
         // A state change WITHIN an open sheet replaces the list without moving focus of
         // its own accord, which would strand a keyboard user on a control that no longer
         // exists. Put focus on the action that survived.
-        if (e.PropertyName == nameof(MainWindowViewModel.DocumentHealthReviewState) && IsVisible)
+        if (!IsVisible)
         {
+            return;
+        }
+
+        if (e.PropertyName is nameof(MainWindowViewModel.DocumentHealthReviewStaleLabel)
+            or nameof(MainWindowViewModel.DocumentHealthReviewEmptyLabel))
+        {
+            SynchronizeLiveRegionAnnouncement();
+            return;
+        }
+
+        if (e.PropertyName == nameof(MainWindowViewModel.DocumentHealthReviewState))
+        {
+            SynchronizeLiveRegionAnnouncement();
             RequestFocusMoveIntoCard();
         }
     }
@@ -123,13 +164,48 @@ public partial class DocumentHealthReviewSheetView : UserControl
         if (change.GetNewValue<bool>())
         {
             _focusBeforeOpen = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement();
+            SynchronizeLiveRegionAnnouncement();
             RequestFocusMoveIntoCard();
         }
         else
         {
+            ClearLiveRegionAnnouncement();
             CancelPendingFocusMove();
             RestoreFocus();
         }
+    }
+
+    internal void SynchronizeLiveRegionAnnouncement()
+    {
+        var announcement = _viewModel?.DocumentHealthReviewState switch
+        {
+            DocumentHealthReviewState.Stale => _viewModel.DocumentHealthReviewStaleLabel,
+            DocumentHealthReviewState.Empty => _viewModel.DocumentHealthReviewEmptyLabel,
+            _ => string.Empty,
+        };
+
+        if (string.IsNullOrEmpty(announcement))
+        {
+            ClearLiveRegionAnnouncement();
+            return;
+        }
+
+        _liveRegionAnnouncementGate.Publish(announcement);
+    }
+
+    private void SynchronizeVisibleLiveRegionAnnouncement()
+    {
+        if (IsVisible)
+        {
+            SynchronizeLiveRegionAnnouncement();
+        }
+    }
+
+    private void ClearLiveRegionAnnouncement()
+    {
+        // A cleared state is intentionally silent: an empty live-region message has no
+        // useful meaning for an assistive-technology user.
+        _liveRegionAnnouncementGate.ClearSilently();
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

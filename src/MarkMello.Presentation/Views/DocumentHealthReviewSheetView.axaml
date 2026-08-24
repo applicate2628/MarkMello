@@ -2,7 +2,8 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:MarkMello.Presentation.ViewModels"
              x:Class="MarkMello.Presentation.Views.DocumentHealthReviewSheetView"
-             x:DataType="vm:MainWindowViewModel">
+             x:DataType="vm:MainWindowViewModel"
+             AutomationProperties.LiveSetting="Polite">
 
   <Grid Name="DocumentHealthReviewScrim"
         IsVisible="{Binding IsDocumentHealthReviewOpen}"
@@ -151,9 +152,7 @@
                 CornerRadius="8"
                 VerticalAlignment="Top"
                 Background="{DynamicResource MmSurfaceBrush}"
-                IsVisible="{Binding IsDocumentHealthReviewStale}"
-                AutomationProperties.LiveSetting="Polite"
-                AutomationProperties.Name="{Binding DocumentHealthReviewStaleLabel}">
+                IsVisible="{Binding IsDocumentHealthReviewStale}">
           <TextBlock Text="{Binding DocumentHealthReviewStaleLabel}"
                      TextWrapping="Wrap"
                      FontSize="12"
@@ -167,9 +166,7 @@
                 CornerRadius="8"
                 VerticalAlignment="Top"
                 Background="{DynamicResource MmSurfaceBrush}"
-                IsVisible="{Binding IsDocumentHealthReviewEmpty}"
-                AutomationProperties.LiveSetting="Polite"
-                AutomationProperties.Name="{Binding DocumentHealthReviewEmptyLabel}">
+                IsVisible="{Binding IsDocumentHealthReviewEmpty}">
           <TextBlock Text="{Binding DocumentHealthReviewEmptyLabel}"
                      TextWrapping="Wrap"
                      FontSize="12"

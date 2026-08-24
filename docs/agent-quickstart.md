@@ -63,7 +63,7 @@ dotnet build MarkMello.sln --no-restore
 
 ```powershell
 Start-Process `
-  -FilePath .\src\MarkMello.Applicate.Desktop\bin\Debug\net10.0\MarkMello.Applicate.exe `
+  -FilePath .\src\MarkMello.Applicate.Desktop\bin\Debug\net10.0-windows\MarkMello.Applicate.exe `
   -ArgumentList .\sample.md
 ```
 
@@ -92,7 +92,7 @@ $heavy = Join-Path $dir "mode-toggle-very-heavy.md"
   ) | Add-Content -Encoding UTF8 $heavy
 }
 Start-Process `
-  -FilePath .\src\MarkMello.Applicate.Desktop\bin\Debug\net10.0\MarkMello.Applicate.exe `
+  -FilePath .\src\MarkMello.Applicate.Desktop\bin\Debug\net10.0-windows\MarkMello.Applicate.exe `
   -ArgumentList $heavy
 ```
 

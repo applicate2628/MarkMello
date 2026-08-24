@@ -15,6 +15,9 @@ using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using MarkMello.Applicate.Desktop.Accessibility;
+using MarkMello.Applicate.Desktop;
+using MarkMello.Presentation.Accessibility;
 using MarkMello.Applicate.Tests.Fakes;
 using MarkMello.Domain;
 using MarkMello.Presentation.ViewModels;
@@ -191,6 +194,659 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
 
             Assert.Equal(DocumentHealthReviewState.Empty, wired.ViewModel.DocumentHealthReviewState);
             Assert.Equal("DocumentHealthReviewCloseActionButton", FocusLabel(wired));
+        });
+    }
+
+    [Fact]
+    public async Task StableSheetPeerAnnouncesEachTerminalReviewStateWithoutUsingFocus()
+    {
+        // This catches the missing peer Name property-change event. It would fail if the
+        // state cards merely become visible, if a transient card owns LiveSetting, or if
+        // a repeated stale transition emits a duplicate announcement.
+        await WithSheetAsync(wired =>
+        {
+            Open(wired);
+
+            var peer = ControlAutomationPeer.CreatePeerForElement(wired.Sheet);
+            var nameChanges = new List<AutomationPropertyChangedEventArgs>();
+            peer.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == AutomationElementIdentifiers.NameProperty)
+                {
+                    nameChanges.Add(e);
+                }
+            };
+
+            Assert.Empty(nameChanges);
+
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+
+            var stale = Assert.Single(nameChanges);
+            Assert.Same(AutomationElementIdentifiers.NameProperty, stale.Property);
+            Assert.Equal(string.Empty, stale.OldValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthReviewStaleLabel, stale.NewValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthReviewStaleLabel, peer.GetName());
+            Assert.Equal(AutomationLiveSetting.Polite, peer.GetLiveSetting());
+            Assert.Equal("DocumentHealthReviewRecheckButton", FocusLabel(wired));
+
+            // A second buffer mutation while stale leaves the state unchanged and must not
+            // re-announce the same message.
+            wired.ViewModel.EditorSession.ApplyInPlaceEditToBuffer(Fixture + "\ntyped again\n");
+            Pump();
+            Assert.Single(nameChanges);
+
+            wired.ViewModel.EditorSession.ApplyInPlaceEditToBuffer("# Title\n\n$$\nE = mc^2\n$$\n");
+            Pump();
+            wired.ViewModel.RecheckDocumentHealthReviewCommand.Execute(null);
+            Pump();
+
+            Assert.Equal(2, nameChanges.Count);
+            var empty = nameChanges[1];
+            Assert.Same(AutomationElementIdentifiers.NameProperty, empty.Property);
+            Assert.Equal(wired.ViewModel.DocumentHealthReviewStaleLabel, empty.OldValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthReviewEmptyLabel, empty.NewValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthReviewEmptyLabel, peer.GetName());
+            Assert.Equal("DocumentHealthReviewCloseActionButton", FocusLabel(wired));
+        });
+    }
+
+    [Fact]
+    public async Task DetachingAndRebindingAStaleSheetSilentlyResetsItsPeerBeforeNewAnnouncements()
+    {
+        await WithSheetAsync(wired =>
+        {
+            Open(wired);
+            var peer = ControlAutomationPeer.CreatePeerForElement(wired.Sheet);
+            var nameChanges = CollectNameChanges(peer);
+
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+            Assert.Single(nameChanges);
+
+            wired.Host.Children.Remove(wired.Sheet);
+            Pump();
+
+            Assert.Equal(string.Empty, AutomationProperties.GetName(wired.Sheet));
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Single(nameChanges);
+
+            var rebound = CreateReviewingViewModel();
+            wired.Sheet.DataContext = rebound;
+            wired.Host.Children.Add(wired.Sheet);
+            Pump();
+
+            Assert.True(wired.Sheet.IsVisible);
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Single(nameChanges);
+
+            rebound.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped again\n");
+            Pump();
+
+            Assert.Equal(2, nameChanges.Count);
+            Assert.Equal(string.Empty, nameChanges[1].OldValue);
+            Assert.Equal(rebound.DocumentHealthReviewStaleLabel, nameChanges[1].NewValue);
+            Assert.Equal("DocumentHealthReviewRecheckButton", FocusLabel(wired));
+
+            rebound.EditorSession.ApplyInPlaceEditToBuffer(Fixture + "\ntyped twice\n");
+            Pump();
+            Assert.Equal(2, nameChanges.Count);
+
+            rebound.EditorSession.ApplyInPlaceEditToBuffer("# Title\n\n$$\nE = mc^2\n$$\n");
+            Pump();
+            rebound.RecheckDocumentHealthReviewCommand.Execute(null);
+            Pump();
+
+            Assert.Equal(3, nameChanges.Count);
+            Assert.Equal(rebound.DocumentHealthReviewStaleLabel, nameChanges[2].OldValue);
+            Assert.Equal(rebound.DocumentHealthReviewEmptyLabel, nameChanges[2].NewValue);
+            Assert.Equal("DocumentHealthReviewCloseActionButton", FocusLabel(wired));
+        });
+    }
+
+    [Fact]
+    public async Task ReplacingAVisibleStaleSheetViewModelSilentlyClearsTheOldPeerName()
+    {
+        await WithSheetAsync(wired =>
+        {
+            Open(wired);
+            var peer = ControlAutomationPeer.CreatePeerForElement(wired.Sheet);
+            var nameChanges = CollectNameChanges(peer);
+
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+            Assert.Single(nameChanges);
+
+            var rebound = CreateReviewingViewModel();
+            wired.Sheet.DataContext = rebound;
+            Pump();
+
+            Assert.True(wired.Sheet.IsVisible);
+            Assert.Equal(string.Empty, AutomationProperties.GetName(wired.Sheet));
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Single(nameChanges);
+        });
+    }
+
+    [Fact]
+    public async Task PersistentBannerPeerRaisesNameChangesWhenItBecomesVisibleOrItsTextChanges()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var banner = new Border();
+            banner.Bind(
+                Visual.IsVisibleProperty,
+                new Binding(nameof(MainWindowViewModel.IsDocumentHealthBannerVisible)));
+            wired.Host.Children.Add(banner);
+            Pump();
+
+            var owner = new DocumentHealthBannerLiveRegion(banner, wired.ViewModel);
+            var peer = ControlAutomationPeer.CreatePeerForElement(banner);
+            var nameChanges = CollectNameChanges(peer);
+
+            wired.ViewModel.DismissDocumentHealthBannerCommand.Execute(null);
+            Pump();
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Empty(nameChanges);
+
+            wired.ViewModel.AnalyzeCurrentDocumentHealth();
+            Pump();
+            Assert.Empty(nameChanges);
+
+            wired.ViewModel.SelectRussianLanguageCommand.Execute(null);
+            Pump();
+            Assert.Empty(nameChanges);
+            banner.UpdateLayout();
+
+            var visible = Assert.Single(nameChanges);
+            Assert.Equal(string.Empty, visible.OldValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthBannerText, visible.NewValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthBannerText, peer.GetName());
+
+            wired.ViewModel.SelectEnglishLanguageCommand.Execute(null);
+            Pump();
+
+            Assert.Equal(2, nameChanges.Count);
+            Assert.Equal(visible.NewValue, nameChanges[1].OldValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthBannerText, nameChanges[1].NewValue);
+
+            owner.Synchronize();
+            Assert.Equal(2, nameChanges.Count);
+
+            wired.ViewModel.DismissDocumentHealthBannerCommand.Execute(null);
+            Pump();
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Equal(2, nameChanges.Count);
+
+            wired.ViewModel.AnalyzeCurrentDocumentHealth();
+            Pump();
+            Assert.Equal(2, nameChanges.Count);
+            wired.ViewModel.DismissDocumentHealthBannerCommand.Execute(null);
+            Pump();
+            banner.UpdateLayout();
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Equal(2, nameChanges.Count);
+
+            wired.ViewModel.AnalyzeCurrentDocumentHealth();
+            Pump();
+            banner.UpdateLayout();
+            Assert.Equal(3, nameChanges.Count);
+            Assert.Equal(string.Empty, nameChanges[2].OldValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthBannerText, nameChanges[2].NewValue);
+
+            owner.Dispose();
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Equal(3, nameChanges.Count);
+
+            wired.ViewModel.SelectEnglishLanguageCommand.Execute(null);
+            Pump();
+            Assert.Equal(3, nameChanges.Count);
+        });
+    }
+
+    [Fact]
+    public async Task InjectedAnnouncementSinkReceivesTheBannerMessageWithoutManagedPeerEvent()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var banner = new Border();
+            wired.Host.Children.Add(banner);
+            Pump();
+            var sink = new RecordingAnnouncementSink();
+            var gate = new LiveRegionAnnouncementGate(banner, sink, "test.activity");
+            var peer = ControlAutomationPeer.CreatePeerForElement(banner);
+            var changes = CollectNameChanges(peer);
+
+            gate.Publish("announcement");
+            banner.UpdateLayout();
+
+            Assert.Equal([("announcement", "test.activity")], sink.Messages);
+            Assert.Empty(changes);
+        });
+    }
+
+    [Fact]
+    public async Task BannerUsesTheInjectedWindowSinkExactlyOnceWithoutManagedPeerDuplicate()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var banner = new Border();
+            wired.Host.Children.Add(banner);
+            Pump();
+            var sink = new RecordingAnnouncementSink();
+            using var owner = new DocumentHealthBannerLiveRegion(banner, wired.ViewModel, sink);
+            var peer = ControlAutomationPeer.CreatePeerForElement(banner);
+            var changes = CollectNameChanges(peer);
+
+            owner.Synchronize();
+            banner.UpdateLayout();
+            owner.Synchronize();
+
+            Assert.Equal(
+                [(wired.ViewModel.DocumentHealthBannerText, "markmello.document-health.banner")],
+                sink.Messages);
+            Assert.Empty(changes);
+        });
+    }
+
+    [Fact]
+    public async Task AttachPopupDeliversFirstVisibleBannerWithoutManualOwnerLayout()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var banner = new Border();
+            var popup = new Avalonia.Controls.Primitives.Popup
+            {
+                PlacementTarget = wired.Host,
+                Child = banner,
+            };
+            wired.Host.Children.Add(popup);
+            Pump();
+            popup.PropertyChanged += (_, change) =>
+            {
+                if (change.Property == Avalonia.Controls.Primitives.Popup.IsOpenProperty
+                    && change.GetNewValue<bool>())
+                {
+                    // Deterministically widen the reported race: popup opening completes
+                    // the owner's only materializing layout before AttachPopup continues.
+                    banner.UpdateLayout();
+                }
+            };
+            var sink = new RecordingAnnouncementSink();
+            using var owner = new DocumentHealthBannerLiveRegion(
+                banner,
+                wired.ViewModel,
+                sink);
+
+            owner.AttachPopup(popup);
+
+            Assert.Equal(
+                [(wired.ViewModel.DocumentHealthBannerText, "markmello.document-health.banner")],
+                sink.Messages);
+        });
+    }
+
+    [Fact]
+    public async Task SheetUsesTheInjectedWindowSinkForEachTerminalStateWithoutManagedPeerDuplicate()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var sink = new RecordingAnnouncementSink();
+            wired.Sheet.SetAccessibilityAnnouncementSink(sink);
+            Open(wired);
+            var peer = ControlAutomationPeer.CreatePeerForElement(wired.Sheet);
+            var changes = CollectNameChanges(peer);
+
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+            wired.ViewModel.EditorSession.ApplyInPlaceEditToBuffer(Fixture + "\ntyped again\n");
+            Pump();
+
+            Assert.Equal(
+                [(wired.ViewModel.DocumentHealthReviewStaleLabel, "markmello.document-health.review-sheet")],
+                sink.Messages);
+            Assert.Empty(changes);
+
+            wired.ViewModel.EditorSession.ApplyInPlaceEditToBuffer("# Title\n\n$$\nE = mc^2\n$$\n");
+            Pump();
+            wired.ViewModel.RecheckDocumentHealthReviewCommand.Execute(null);
+            Pump();
+
+            Assert.Equal(2, sink.Messages.Count);
+            Assert.Equal(
+                (wired.ViewModel.DocumentHealthReviewEmptyLabel, "markmello.document-health.review-sheet"),
+                sink.Messages[1]);
+            Assert.Empty(changes);
+        });
+    }
+
+    [Fact]
+    public async Task CompositionInjectsTheSameWindowSinkIntoTheSingletonSheetAndBanner()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var sink = new RecordingAnnouncementSink();
+            var failures = new List<AccessibilityAnnouncementFailure>();
+            using var composition = Assert.IsType<DocumentHealthAccessibilityComposition>(
+                ApplicateMainWindow.CreateDocumentHealthAccessibilityComposition(
+                    wired.Window,
+                    sink,
+                    failures.Add));
+
+            var banner = new Border();
+            wired.Host.Children.Add(banner);
+            Pump();
+            using var bannerOwner = composition.CreateBanner(banner, wired.ViewModel);
+            var bannerChanges = CollectNameChanges(ControlAutomationPeer.CreatePeerForElement(banner));
+            var sheetChanges = CollectNameChanges(ControlAutomationPeer.CreatePeerForElement(wired.Sheet));
+
+            bannerOwner.Synchronize();
+            banner.UpdateLayout();
+            Open(wired);
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+
+            Assert.Equal(2, sink.Messages.Count);
+            Assert.Equal(
+                (wired.ViewModel.DocumentHealthBannerText, "markmello.document-health.banner"),
+                sink.Messages[0]);
+            Assert.Equal(
+                (wired.ViewModel.DocumentHealthReviewStaleLabel, "markmello.document-health.review-sheet"),
+                sink.Messages[1]);
+            Assert.Empty(bannerChanges);
+            Assert.Empty(sheetChanges);
+            Assert.Empty(failures);
+        });
+    }
+
+    [Fact]
+    public async Task CompositionObservesOneFailedResultForTheBannerAndSheet()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var sink = new RecordingAnnouncementSink
+            {
+                ResultFactory = (_, activityId) => AccessibilityAnnouncementResult.Failed(
+                    new AccessibilityAnnouncementFailure(
+                        "test-announcement-failed",
+                        AccessibilityAnnouncementSeverity.Degraded,
+                        activityId,
+                        new InvalidOperationException("forced failure"))),
+            };
+            var failures = new List<AccessibilityAnnouncementFailure>();
+            using var composition = Assert.IsType<DocumentHealthAccessibilityComposition>(
+                ApplicateMainWindow.CreateDocumentHealthAccessibilityComposition(
+                    wired.Window,
+                    sink,
+                    failures.Add));
+
+            var banner = new Border();
+            wired.Host.Children.Add(banner);
+            Pump();
+            using var bannerOwner = composition.CreateBanner(banner, wired.ViewModel);
+
+            bannerOwner.Synchronize();
+            banner.UpdateLayout();
+            Open(wired);
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+
+            Assert.Equal(2, failures.Count);
+            Assert.Equal("markmello.document-health.banner", failures[0].ActivityId);
+            Assert.Equal("markmello.document-health.review-sheet", failures[1].ActivityId);
+            Assert.All(failures, failure =>
+            {
+                Assert.Equal("test-announcement-failed", failure.FailureId);
+                Assert.Equal(AccessibilityAnnouncementSeverity.Degraded, failure.Severity);
+            });
+            Assert.Equal(2, sink.Messages.Count);
+        });
+    }
+
+    [Fact]
+    public async Task ThrowingFailureObserverDoesNotEscapeOrRepeatTheAnnouncement()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var failure = new AccessibilityAnnouncementFailure(
+                "test-announcement-failed",
+                AccessibilityAnnouncementSeverity.Degraded,
+                "test.activity");
+            var sink = new RecordingAnnouncementSink
+            {
+                ResultFactory = (_, _) => AccessibilityAnnouncementResult.Failed(failure),
+            };
+            var gate = new LiveRegionAnnouncementGate(
+                wired.Sheet,
+                sink,
+                "test.activity",
+                _ => throw new InvalidOperationException("observer failed"));
+
+            var escaped = Record.Exception(() =>
+            {
+                gate.Publish("announcement");
+                wired.Sheet.UpdateLayout();
+            });
+
+            Assert.Null(escaped);
+            Assert.Single(sink.Messages);
+        });
+    }
+
+    [Fact]
+    public async Task DeferredAnnouncementFailureIsObservedExactlyOnce()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var failure = new AccessibilityAnnouncementFailure(
+                "test-announcement-failed",
+                AccessibilityAnnouncementSeverity.Degraded,
+                "test.deferred");
+            var sink = new RecordingAnnouncementSink
+            {
+                ResultFactory = (_, _) => AccessibilityAnnouncementResult.Failed(failure),
+            };
+            var failures = new List<AccessibilityAnnouncementFailure>();
+            var owner = new Border();
+            wired.Host.Children.Add(owner);
+            var gate = new LiveRegionAnnouncementGate(
+                owner,
+                sink,
+                "test.deferred",
+                failures.Add);
+
+            var pending = gate.Publish("deferred announcement");
+            Assert.True(pending.Succeeded);
+            Assert.Empty(failures);
+
+            owner.UpdateLayout();
+            owner.UpdateLayout();
+
+            Assert.Single(failures);
+            Assert.Same(failure, failures[0]);
+            Assert.Single(sink.Messages);
+        });
+    }
+
+    [Fact]
+    public async Task MaterializedAnnouncementReturnsAndObservesTheSameFailureExactlyOnce()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var sink = new RecordingAnnouncementSink();
+            var failures = new List<AccessibilityAnnouncementFailure>();
+            var owner = new Border();
+            wired.Host.Children.Add(owner);
+            var gate = new LiveRegionAnnouncementGate(
+                owner,
+                sink,
+                "test.immediate",
+                failures.Add);
+
+            gate.Publish("materialize");
+            owner.UpdateLayout();
+            Assert.Empty(failures);
+
+            var failure = new AccessibilityAnnouncementFailure(
+                "test-announcement-failed",
+                AccessibilityAnnouncementSeverity.Degraded,
+                "test.immediate");
+            sink.ResultFactory = (_, _) => AccessibilityAnnouncementResult.Failed(failure);
+
+            var result = gate.Publish("immediate failure");
+
+            Assert.False(result.Succeeded);
+            Assert.Same(failure, result.Failure);
+            Assert.Single(failures);
+            Assert.Same(failure, failures[0]);
+            Assert.Equal(2, sink.Messages.Count);
+        });
+    }
+
+    [Fact]
+    public async Task CompositionRefusesMissingOrAmbiguousReviewSheetRoots()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var sink = new RecordingAnnouncementSink();
+            using var composition = new DocumentHealthAccessibilityComposition(sink);
+            var emptyRoot = new Panel();
+            Assert.False(composition.TryAttachSheet(emptyRoot));
+
+            var duplicate = new DocumentHealthReviewSheetView
+            {
+                DataContext = wired.ViewModel,
+                IsVisible = false,
+            };
+            wired.Host.Children.Add(duplicate);
+            Pump();
+
+            Assert.False(composition.TryAttachSheet(wired.Window));
+            Assert.Empty(sink.Messages);
+        });
+    }
+
+    [Fact]
+    public async Task StaleSheetUpdatesItsStablePeerForTheCurrentLanguageWithoutMovingFocus()
+    {
+        await WithSheetAsync(wired =>
+        {
+            Open(wired);
+            var peer = ControlAutomationPeer.CreatePeerForElement(wired.Sheet);
+            var nameChanges = CollectNameChanges(peer);
+
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+            Assert.Single(nameChanges);
+            Assert.Equal("DocumentHealthReviewRecheckButton", FocusLabel(wired));
+
+            wired.ViewModel.SelectRussianLanguageCommand.Execute(null);
+            Pump();
+
+            Assert.Equal(2, nameChanges.Count);
+            Assert.Equal(nameChanges[0].NewValue, nameChanges[1].OldValue);
+            Assert.Equal(wired.ViewModel.DocumentHealthReviewStaleLabel, nameChanges[1].NewValue);
+            Assert.Equal("DocumentHealthReviewRecheckButton", FocusLabel(wired));
+
+            wired.Sheet.SynchronizeLiveRegionAnnouncement();
+            Assert.Equal(2, nameChanges.Count);
+        });
+    }
+
+    [Fact]
+    public async Task DirectEmptyEntryAndTerminalCloseAnnounceOnlyTheStateMessage()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var empty = CreateEmptyReviewViewModel();
+            var sheet = new DocumentHealthReviewSheetView { DataContext = empty, IsVisible = false };
+            wired.Host.Children.Add(sheet);
+            Pump();
+
+            var peer = ControlAutomationPeer.CreatePeerForElement(sheet);
+            var nameChanges = CollectNameChanges(peer);
+            sheet.IsVisible = true;
+            Assert.Empty(nameChanges);
+            empty.SelectRussianLanguageCommand.Execute(null);
+            Assert.Empty(nameChanges);
+            Pump();
+
+            var announced = Assert.Single(nameChanges);
+            Assert.Equal(string.Empty, announced.OldValue);
+            Assert.Equal(empty.DocumentHealthReviewEmptyLabel, announced.NewValue);
+            Assert.Equal(empty.DocumentHealthReviewEmptyLabel, peer.GetName());
+            sheet.UpdateLayout();
+            Assert.Single(nameChanges);
+
+            empty.CancelDocumentHealthReviewCommand.Execute(null);
+            Pump();
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Single(nameChanges);
+        });
+    }
+
+    [Fact]
+    public async Task PendingEmptySheetAnnouncementIsCancelledByHideDetachOrViewModelEnd()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var empty = CreateEmptyReviewViewModel();
+            var sheet = new DocumentHealthReviewSheetView { DataContext = empty, IsVisible = false };
+            wired.Host.Children.Add(sheet);
+            Pump();
+            var peer = ControlAutomationPeer.CreatePeerForElement(sheet);
+            var changes = CollectNameChanges(peer);
+
+            sheet.IsVisible = true;
+            Assert.Empty(changes);
+            sheet.IsVisible = false;
+            sheet.UpdateLayout();
+            Assert.Empty(changes);
+            Assert.Equal(string.Empty, peer.GetName());
+
+            sheet.IsVisible = true;
+            Assert.Empty(changes);
+            wired.Host.Children.Remove(sheet);
+            sheet.UpdateLayout();
+            Assert.Empty(changes);
+            Assert.Equal(string.Empty, peer.GetName());
+
+            var replacement = new DocumentHealthReviewSheetView { DataContext = empty, IsVisible = false };
+            wired.Host.Children.Add(replacement);
+            Pump();
+            var replacementPeer = ControlAutomationPeer.CreatePeerForElement(replacement);
+            var replacementChanges = CollectNameChanges(replacementPeer);
+            replacement.IsVisible = true;
+            Assert.Empty(replacementChanges);
+            replacement.DataContext = null;
+            replacement.UpdateLayout();
+            Assert.Empty(replacementChanges);
+            Assert.Equal(string.Empty, replacementPeer.GetName());
+        });
+    }
+
+    [Fact]
+    public async Task RowCheckboxToggleAndStaleCloseDoNotRaiseLiveRegionNameChanges()
+    {
+        await WithSheetAsync(wired =>
+        {
+            Open(wired);
+            var peer = ControlAutomationPeer.CreatePeerForElement(wired.Sheet);
+            var nameChanges = CollectNameChanges(peer);
+
+            wired.Window.KeyPress(Key.Space, RawInputModifiers.None, PhysicalKey.Space, null);
+            wired.Window.KeyRelease(Key.Space, RawInputModifiers.None, PhysicalKey.Space, null);
+            Pump();
+            Assert.Empty(nameChanges);
+
+            wired.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer(Fixture + "\ntyped\n");
+            Pump();
+            Assert.Single(nameChanges);
+
+            wired.ViewModel.CancelDocumentHealthReviewCommand.Execute(null);
+            Pump();
+            Assert.Equal(string.Empty, peer.GetName());
+            Assert.Single(nameChanges);
         });
     }
 
@@ -405,7 +1061,27 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
         window.Show();
         Pump();
 
-        return new WiredSheet(window, viewModel, sheet, outside);
+        return new WiredSheet(window, viewModel, sheet, outside, host);
+    }
+
+    private static MainWindowViewModel CreateReviewingViewModel()
+    {
+        var viewModel = MinimalMainWindowViewModelFactory.Create();
+        viewModel.Document = new MarkdownSource("review.md", "review.md", Fixture);
+        viewModel.AnalyzeCurrentDocumentHealth();
+        Assert.True(viewModel.IsDocumentHealthBannerVisible, "Setup: the rebound fixture must raise the banner.");
+        viewModel.OpenDocumentHealthReviewCommand.Execute(null);
+        Assert.Equal(DocumentHealthReviewState.Reviewing, viewModel.DocumentHealthReviewState);
+        return viewModel;
+    }
+
+    private static MainWindowViewModel CreateEmptyReviewViewModel()
+    {
+        var viewModel = CreateReviewingViewModel();
+        viewModel.EditorSession!.ApplyInPlaceEditToBuffer("# Title\n\n$$\nE = mc^2\n$$\n");
+        viewModel.RecheckDocumentHealthReviewCommand.Execute(null);
+        Assert.Equal(DocumentHealthReviewState.Empty, viewModel.DocumentHealthReviewState);
+        return viewModel;
     }
 
     private static void Open(WiredSheet wired)
@@ -456,6 +1132,33 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
         }
     }
 
+    private static List<AutomationPropertyChangedEventArgs> CollectNameChanges(AutomationPeer peer)
+    {
+        var changes = new List<AutomationPropertyChangedEventArgs>();
+        peer.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == AutomationElementIdentifiers.NameProperty)
+            {
+                changes.Add(e);
+            }
+        };
+        return changes;
+    }
+
+    private sealed class RecordingAnnouncementSink : IAccessibilityAnnouncementSink
+    {
+        public List<(string Message, string ActivityId)> Messages { get; } = [];
+
+        public Func<string, string, AccessibilityAnnouncementResult> ResultFactory { get; set; }
+            = (_, _) => AccessibilityAnnouncementResult.Success();
+
+        public AccessibilityAnnouncementResult Announce(string message, string activityId)
+        {
+            Messages.Add((message, activityId));
+            return ResultFactory(message, activityId);
+        }
+    }
+
     private static string ReadRepositorySource(params string[] relativeParts)
     {
         var parts = new List<string> { AppContext.BaseDirectory, "..", "..", "..", "..", ".." };
@@ -494,5 +1197,6 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
         Window Window,
         MainWindowViewModel ViewModel,
         DocumentHealthReviewSheetView Sheet,
-        Button Outside);
+        Button Outside,
+        Panel Host);
 }

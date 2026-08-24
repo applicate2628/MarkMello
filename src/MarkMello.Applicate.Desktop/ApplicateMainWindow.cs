@@ -14,6 +14,7 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using MarkMello.Application.Abstractions;
+using MarkMello.Applicate.Desktop.Accessibility;
 using MarkMello.Applicate.Desktop.Activation;
 using MarkMello.Applicate.Desktop.Diagnostics;
 using MarkMello.Applicate.Desktop.Editing;
@@ -21,6 +22,7 @@ using MarkMello.Applicate.Desktop.Rendering;
 using MarkMello.Applicate.Desktop.Views;
 using MarkMello.Domain;
 using MarkMello.Presentation;
+using MarkMello.Presentation.Accessibility;
 using MarkMello.Presentation.ViewModels;
 using MarkMello.Presentation.Views;
 using Microsoft.Extensions.DependencyInjection;
@@ -78,6 +80,8 @@ public sealed class ApplicateMainWindow : MainWindow
     private ApplicateSiblingMountBridge? _siblingMountBridge;
     private ApplicateModeTransactionHostRouter? _modeTransactionHostRouter;
     private ApplicateAirspaceCompositor? _airspaceCompositor;
+    private DocumentHealthAccessibilityComposition? _documentHealthAccessibilityComposition;
+    private DocumentHealthBannerLiveRegion? _documentHealthBannerLiveRegion;
     private MarkMello.Presentation.Views.EditWorkspaceView? _editWorkspaceView;
     private readonly ApplicateMountPoints _mountPoints;
     private bool _editModeHotkeyDown;
@@ -136,6 +140,7 @@ public sealed class ApplicateMainWindow : MainWindow
         InstallTabHotkeys();
         InstallDocumentHealthBannerEscape(viewModel);
         InstallDocumentHealthReviewEnter(viewModel);
+        Opened += OnApplicateAccessibilityOpened;
         Opened += (_, _) => Title = $"{Title} [Applicate overlay]";
         Opened += (_, _) => Avalonia.Threading.Dispatcher.UIThread.Post(
             InstallStatusHintAboveWebView,
@@ -161,6 +166,60 @@ public sealed class ApplicateMainWindow : MainWindow
             .MarkStartupDocumentPublishReady();
         ApplicateTrace.DiagMs("startup-applicate-window", "startup-document-publish-ready");
     }
+
+    internal static DocumentHealthAccessibilityComposition? CreateDocumentHealthAccessibilityComposition(
+        Visual root,
+        IAccessibilityAnnouncementSink announcementSink,
+        Action<AccessibilityAnnouncementFailure>? failureObserver = null)
+    {
+        var composition = new DocumentHealthAccessibilityComposition(
+            announcementSink,
+            failureObserver);
+        if (composition.TryAttachSheet(root))
+        {
+            return composition;
+        }
+
+        composition.Dispose();
+        return null;
+    }
+
+    private void OnApplicateAccessibilityOpened(object? sender, EventArgs e)
+    {
+        Opened -= OnApplicateAccessibilityOpened;
+        var hwnd = IsVisible
+            ? TryGetPlatformHandle()?.Handle ?? IntPtr.Zero
+            : IntPtr.Zero;
+        if (hwnd == IntPtr.Zero)
+        {
+            ApplicateTrace.Diag(
+                "accessibility-notification",
+                "composition-skipped",
+                "reason=root-hwnd-unavailable");
+            return;
+        }
+
+        var sink = new WindowsAccessibilityNotificationSink(hwnd);
+        _documentHealthAccessibilityComposition = CreateDocumentHealthAccessibilityComposition(
+            this,
+            sink,
+            ReportAccessibilityAnnouncementFailure);
+        if (_documentHealthAccessibilityComposition is null)
+        {
+            ApplicateTrace.Diag(
+                "accessibility-notification",
+                "composition-skipped",
+                "reason=review-sheet-not-singleton");
+        }
+    }
+
+    private static void ReportAccessibilityAnnouncementFailure(
+        AccessibilityAnnouncementFailure failure)
+        => ApplicateTrace.Diag(
+            "accessibility-notification",
+            "raise-failed",
+            $"failure={failure.FailureId} severity={failure.Severity} activity={failure.ActivityId} exception={failure.Cause?.GetType().Name ?? "none"}");
+
 
     // THE window-side observation of the persisted session, and the single owner of every window-side
     // read of it. Before this field the hold decision below and the posted bridge restore each read the
@@ -616,18 +675,16 @@ public sealed class ApplicateMainWindow : MainWindow
 
         // Anchored at the BOTTOM of the body; the export-failure notice takes the
         // right edge mid-height, so the two never overlap.
+        _documentHealthBannerLiveRegion = BuildDocumentHealthBanner(
+            viewModel,
+            _documentHealthAccessibilityComposition);
         _healthBannerPopup = CreateBodyNoticePopup(
             bodyPanel,
             Avalonia.Controls.Primitives.PopupPositioning.PopupAnchor.Bottom,
             Avalonia.Controls.Primitives.PopupPositioning.PopupGravity.Top,
-            BuildDocumentHealthBanner());
+            _documentHealthBannerLiveRegion.Owner);
         bodyPanel.Children.Add(_healthBannerPopup);
-
-        BindNoticeVisibility(
-            _healthBannerPopup,
-            viewModel,
-            nameof(MainWindowViewModel.IsDocumentHealthBannerVisible),
-            () => viewModel.IsDocumentHealthBannerVisible);
+        _documentHealthBannerLiveRegion.AttachPopup(_healthBannerPopup);
     }
 
     /// <summary>
@@ -1323,7 +1380,9 @@ public sealed class ApplicateMainWindow : MainWindow
     /// rests on the glyph or the accent colour alone (WCAG 1.3.1).
     /// </para>
     /// </summary>
-    private static Control BuildDocumentHealthBanner()
+    private static DocumentHealthBannerLiveRegion BuildDocumentHealthBanner(
+        MainWindowViewModel viewModel,
+        DocumentHealthAccessibilityComposition? accessibilityComposition)
     {
         static Avalonia.Data.Binding B(string path) => new(path);
 
@@ -1414,22 +1473,8 @@ public sealed class ApplicateMainWindow : MainWindow
         // finding itself is in the strip text, which is also the accessible name, so
         // nothing required is reachable by pointer alone.
         border.Bind(ToolTip.TipProperty, B(nameof(MainWindowViewModel.DocumentHealthBannerTooltip)));
-        border.Bind(
-            Avalonia.Automation.AutomationProperties.NameProperty,
-            B(nameof(MainWindowViewModel.DocumentHealthBannerText)));
-        // Ask the UIA bridge to announce the sentence when the banner appears, WITHOUT
-        // moving focus — the one mechanism WCAG 4.1.3 gives a status message.
-        // ASSUMPTION (UNVERIFIED): that Avalonia 12.1.0's Windows UIA bridge actually
-        // raises LiveRegionChanged from this. The property and the AutomationLiveSetting
-        // enum are present in the pinned assembly (probed), but whether a screen reader
-        // speaks it was not tested; resolving probe is Accessibility Insights for
-        // Windows plus a screen reader on a document with a multi-line "\[" block. If it
-        // does not, the banner degrades to being announced when the reader navigates to
-        // it, and every other clause of the accessibility contract still holds.
-        Avalonia.Automation.AutomationProperties.SetLiveSetting(
-            border,
-            Avalonia.Automation.AutomationLiveSetting.Polite);
-        return border;
+        return accessibilityComposition?.CreateBanner(border, viewModel)
+            ?? new DocumentHealthBannerLiveRegion(border, viewModel);
     }
 
     // Export-failure notice content: title, the verbatim typed status + detail,
@@ -2720,6 +2765,11 @@ public sealed class ApplicateMainWindow : MainWindow
         _siblingMountBridge = null;
         _modeTransactionHostRouter?.Dispose();
         _modeTransactionHostRouter = null;
+        _documentHealthBannerLiveRegion?.Dispose();
+        _documentHealthBannerLiveRegion = null;
+        _documentHealthAccessibilityComposition?.Dispose();
+        _documentHealthAccessibilityComposition = null;
+        Opened -= OnApplicateAccessibilityOpened;
         ApplicateWebMarkdownDocumentView.HostShortcutHandler = null;
         (DataContext as MainWindowViewModel)?.StopPeriodicUpdateChecks();
         Closed -= OnApplicateMainWindowClosed;
