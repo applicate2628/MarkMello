@@ -54,10 +54,6 @@ public sealed record ReadingPreferences(
     public const double MaxTocColumnWidth = 480;
     public const double DefaultTocColumnWidth = 240;
 
-    private const int LegacyNarrowContentWidth = 580;
-    private const int LegacyMediumContentWidth = 720;
-    private const int LegacyWideContentWidth = 860;
-
     /// <summary>
     /// Безопасные значения по умолчанию. Используются при отсутствии или повреждении сохранённых настроек.
     /// </summary>
@@ -137,17 +133,9 @@ public sealed record ReadingPreferences(
 
     private static int NormalizeContentWidth(int value)
     {
-        var migrated = value switch
-        {
-            LegacyNarrowContentWidth => NarrowContentWidth,
-            LegacyMediumContentWidth => MediumContentWidth,
-            LegacyWideContentWidth => WideContentWidth,
-            _ => value
-        };
-
         // Persist the manual resizer width EXACTLY — only clamp to a sane range, do
         // not snap to a step grid (the user expects the column where they left it).
-        return Math.Clamp(migrated, MinContentWidth, MaxContentWidth);
+        return Math.Clamp(value, MinContentWidth, MaxContentWidth);
     }
 
     private static double NormalizeTocColumnWidth(double value)

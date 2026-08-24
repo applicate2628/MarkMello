@@ -199,30 +199,11 @@ public sealed class ReadingWidthEntryTests
     }
 
     [Theory]
-    [InlineData("580", 640)]
-    [InlineData("720", 820)]
-    [InlineData("860", 1080)]
-    public void AWidthTheMigrationRewritesIsStillStatedAsWhatWasStored(string typed, int expectedStored)
+    [InlineData("580", 580)]
+    [InlineData("720", 720)]
+    [InlineData("860", 860)]
+    public void CommittingAnExactInRangeWidthStoresAndStatesThatExactWidth(string typed, int expectedStored)
     {
-        // WITNESS, not a specification. ReadingPreferences.NormalizeContentWidth
-        // (src/MarkMello.Domain/ReadingPreferences.cs:138-151) carries a legacy
-        // migration — 580->640, 720->820, 860->1080 — and Normalize runs on every
-        // WRITE, not only at load, so these three widths cannot be set at all:
-        // not by this entry, and not by the width handle either. That is a
-        // pre-existing defect at HEAD with its own root (a migration living on
-        // the validation path) and its own record,
-        // bugs/2026-08-12-three-widths-cannot-be-set-because-a-load-time-migration-runs-on-every-write.md.
-        // It is deliberately NOT worked around here: the entry writes through
-        // ContentWidthSetting exactly like the three presets do, and special-
-        // casing these values in the field would hide the defect while leaving
-        // the drag handle to hit it.
-        //
-        // The load-bearing assertion is the second one, and it is the invariant
-        // this entry owns: whatever the preference decides to store, the field
-        // states THAT and not what was typed. It is expressed against the stored
-        // value rather than a literal, so it stays true — and stays this file's
-        // guard — after the record above is fixed. The first assertion is the one
-        // that documents today's defect, and it is the line to update then.
         var viewModel = CreateViewModel(OperatorConfiguredContentWidth);
 
         viewModel.ContentWidthText = typed;
@@ -233,7 +214,10 @@ public sealed class ReadingWidthEntryTests
         Assert.Equal(
             viewModel.ReadingPreferences.ContentWidth.ToString(System.Globalization.CultureInfo.InvariantCulture),
             viewModel.ContentWidthText);
-        Assert.NotEqual(typed, viewModel.ContentWidthText);
+        Assert.Equal(typed, viewModel.ContentWidthText);
+        Assert.False(viewModel.IsNarrowWidthSelected);
+        Assert.False(viewModel.IsMediumWidthSelected);
+        Assert.False(viewModel.IsWideWidthSelected);
     }
 
     [Theory]

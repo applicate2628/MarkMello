@@ -33,16 +33,16 @@ public sealed class ReadingLayoutMetricsTests
         // F-02 fix: when the active ContentWidth differs from the
         // Normalize(...) result, the formula widens the padding so the
         // rendered column still reaches the canonical max width.
-        var preferences = ReadingPreferences.Default with { ContentWidth = 580 };
-        // Normalize migrates the legacy 580 -> 640 (NarrowContentWidth); manual
-        // widths now persist exactly, so use a legacy value that still re-maps.
+        var preferences = ReadingPreferences.Default with { ContentWidth = 319 };
+        // The width is genuinely out of range, so normalization still raises it
+        // to the persisted floor before the compensation formula is applied.
         var normalized = ReadingPreferences.Normalize(preferences);
-        Assert.Equal(ReadingPreferences.NarrowContentWidth, normalized.ContentWidth);
+        Assert.Equal(ReadingPreferences.MinContentWidth, normalized.ContentWidth);
 
         var horizontalPadding = ReadingLayoutMetrics.GetDocumentHorizontalPadding(preferences);
 
         Assert.Equal(
-            ReadingPreferences.NarrowContentWidth + ReadingLayoutMetrics.DocumentHorizontalPadding - 580d,
+            145d,
             horizontalPadding);
     }
 }

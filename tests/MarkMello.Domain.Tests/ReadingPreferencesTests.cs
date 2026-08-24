@@ -66,16 +66,19 @@ public sealed class ReadingPreferencesTests
     }
 
     [Theory]
-    [InlineData(580, ReadingPreferences.NarrowContentWidth)]
-    [InlineData(720, ReadingPreferences.MediumContentWidth)]
-    [InlineData(860, ReadingPreferences.WideContentWidth)]
-    public void NormalizeMigratesLegacyPresetContentWidths(int legacyWidth, int expectedWidth)
+    [InlineData(321)]
+    [InlineData(580)]
+    [InlineData(720)]
+    [InlineData(860)]
+    [InlineData(1461)]
+    [InlineData(8191)]
+    public void NormalizePreservesEveryInRangeContentWidthExactly(int contentWidth)
     {
-        var candidate = ReadingPreferences.Default with { ContentWidth = legacyWidth };
+        var candidate = ReadingPreferences.Default with { ContentWidth = contentWidth };
 
         var normalized = ReadingPreferences.Normalize(candidate);
 
-        Assert.Equal(expectedWidth, normalized.ContentWidth);
+        Assert.Equal(contentWidth, normalized.ContentWidth);
     }
 
     [Theory]

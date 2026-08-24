@@ -1,6 +1,7 @@
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text.Json;
 using MarkMello.Domain;
 using MarkMello.Infrastructure.Settings;
 
@@ -43,6 +44,65 @@ public sealed class JsonSettingsStoreTests
             Assert.Equal(ThemeMode.Dark, actualTheme);
             Assert.Equal(AppLanguage.Russian, actualLanguage);
             Assert.Equal(new WindowPlacement(120, 80, 900, 700, IsMaximized: true), actualWindowPlacement);
+        }
+        finally
+        {
+            DeleteDirectory(rootDirectory);
+        }
+    }
+
+    [Theory]
+    [InlineData(580)]
+    [InlineData(720)]
+    [InlineData(860)]
+    public async Task LoadAndSaveRoundTripPreservesExactInRangeContentWidthWithoutChangingWireShape(int contentWidth)
+    {
+        var rootDirectory = CreateTempDirectory();
+        const string settingsFileName = "settings.json";
+        var settingsFilePath = Path.Combine(rootDirectory, settingsFileName);
+        var json = $$"""
+        {
+          "theme": "Dark",
+          "preferences": {
+            "fontFamily": "Serif",
+            "fontSize": 18,
+            "lineHeight": 1.7,
+            "contentWidth": {{contentWidth}},
+            "documentMinimapMode": "Auto",
+            "rendererBackend": "WebView",
+            "widthResizerVisibility": "OnHover",
+            "lightPalette": "White",
+            "modeSwitchSmoothEnabled": true,
+            "modeSwitchSmoothDurationMs": 180,
+            "tocColumnWidth": 240
+          },
+          "language": "Russian",
+          "windowPlacement": null
+        }
+        """;
+
+        try
+        {
+            await File.WriteAllTextAsync(settingsFilePath, json);
+
+            var store = new JsonSettingsStore(rootDirectory);
+            var loaded = await store.LoadPreferencesAsync();
+            Assert.Equal(contentWidth, loaded.ContentWidth);
+
+            await store.SavePreferencesAsync(loaded);
+
+            using var saved = JsonDocument.Parse(await File.ReadAllTextAsync(settingsFilePath));
+            var root = saved.RootElement;
+            Assert.Equal(
+                "language,preferences,theme,windowPlacement",
+                string.Join(',', root.EnumerateObject().Select(property => property.Name).OrderBy(name => name)));
+            Assert.False(root.TryGetProperty("version", out _));
+            var preferences = root.GetProperty("preferences");
+            Assert.Equal(contentWidth, preferences.GetProperty("contentWidth").GetInt32());
+            Assert.False(preferences.TryGetProperty("contentWidthOrigin", out _));
+
+            var reloaded = await new JsonSettingsStore(rootDirectory).LoadPreferencesAsync();
+            Assert.Equal(contentWidth, reloaded.ContentWidth);
         }
         finally
         {

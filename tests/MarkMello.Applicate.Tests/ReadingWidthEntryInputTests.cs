@@ -155,28 +155,18 @@ public sealed class ReadingWidthEntryInputTests
     }
 
     [Fact]
-    public async Task AWidthTheMigrationRewritesIsShownOnScreenAsWhatWasStored()
+    public async Task AnExactInRangeWidthIsStoredAndShownOnScreenAfterEnter()
     {
         await RunOnPanel(panel =>
         {
-            // The on-screen half of the same witness
-            // ReadingWidthEntryTests.AWidthTheMigrationRewritesIsStillStatedAsWhatWasStored
-            // states: ReadingPreferences.NormalizeContentWidth rewrites 860 to
-            // 1080 on every write (a pre-existing defect with its own record,
-            // bugs/2026-08-12-three-widths-cannot-be-set-because-a-load-time-migration-runs-on-every-write.md).
-            // What this file has to prove is that the FIELD does not then sit
-            // there showing 860 over a stored 1080 — a field echoing the typed
-            // text instead of re-reading the setting would be a new defect, and
-            // only a run through the real binding can show it is not happening.
             var entry = FindWidthEntry(panel.Root);
             entry.Focus(NavigationMethod.Tab);
             entry.Text = "860";
 
             PressKey(panel.Window, Key.Enter, PhysicalKey.Enter);
 
-            Assert.Equal(ReadingPreferences.WideContentWidth, panel.ViewModel.ReadingPreferences.ContentWidth);
-            Assert.Equal("1080", entry.Text);
-            Assert.NotEqual("860", entry.Text);
+            Assert.Equal(860, panel.ViewModel.ReadingPreferences.ContentWidth);
+            Assert.Equal("860", entry.Text);
         });
     }
 
