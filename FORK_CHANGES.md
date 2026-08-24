@@ -89,16 +89,11 @@ those lines destroyed them. About one correct repair in two hundred and thirty.
 A warning that is wrong that often is not merely useless. It is worse than useless, because a reader learns
 to dismiss it without looking, including on the one occasion it was right.
 
-So the banner now **reports and does nothing else**. There is no write, no backup file, no reload — the
-document is never touched. And it now speaks up about only one thing, the one thing this check does
-accurately: a display formula written with `\[ … \]` where this reader expects `$$ … $$`. Measured on the
-same corpus, that judgement is right **56 times out of 58**. Changing those delimiters is a small edit you
-make yourself, and now the application tells you where rather than doing it behind your back.
-
-**What you lose, stated plainly:** if you really did split a formula across two lines, nothing offers to
-rejoin it any more. That case exists — it occurred four times in twenty-nine thousand documents — and it is
-now yours to fix. A reviewed version of the repair, one that shows you the exact change before it happens, is
-the intended next step rather than a promise abandoned.
+The banner itself does not write automatically: it never overwrites the file, creates a backup, or reloads
+the document. For supported multi-line `\[ … \]` delimiter changes, choose **Review changes…** to inspect
+every proposed edit, exclude any row, and apply exactly the selected delimiter replacements to the current
+editor buffer. The action does not save to disk; undo or discard remains under the reader's control. No
+reviewed repair re-joins a split inline formula, so that separate case is still manual.
 
 The banner also became reachable: its dismiss control is now a labelled button instead of a bare `×`, it
 carries a name for screen readers, and `Escape` closes it.
@@ -175,10 +170,14 @@ compared against the previous release over **160,000 generated documents**, with
 the parsed code blocks of both outputs. The result: **13,203 documents that the old version damaged are now
 left intact, and zero documents are damaged that were not damaged before.** The change is strictly one-way.
 Separately, the whole 14-document formula corpus renders with **one line removed and one added**, and the
-removal *is* a defect — a leaked token found inside the corpus itself. Tests: **1,630 passing**, up from 1,603
-at the start of this work. The new logic was checked by deliberately corrupting it twenty-three
+removal *is* a defect — a leaked token found inside the corpus itself. At that validation point, the focused
+suite had **1,630 passing tests**, up from 1,603 at the start of this work. The new logic was checked by
+deliberately corrupting it twenty-three
 times; twenty-two of those corruptions turned a test red. The twenty-third is a guard deliberately kept for a
 boundary that cannot arise today, and the code says so where it sits.
+
+Final release verification: **1,801 .NET tests** and **500 renderer tests across 62 files** passed; the
+renderer bundle was deterministic.
 
 **The new rule's own limits, stated because this is the kind of claim that gets quietly overstated.** It looks
 at two line shapes — a list bullet and a quote marker — which is narrower than the reasoning behind it, and it is
@@ -206,9 +205,22 @@ than the check itself and is being designed separately. Commands indented *insid
 inside a block quote they now survive, because the quote marker on the continuation line is what the new rule
 refuses. Commands following a fenced or displayed block with no blank line between them are also still merged. A
 shell prompt written outside a code block is still set as mathematics: the rule that would fix it was measured and
-**loses 13 real formulas to recover 39**, so it was declined rather than shipped blind. And the splitter that
-handles displayed formulas is blind to indented code in the way the inline scanner just stopped being. None of
-these is a regression; all predate this release.
+**loses 13 real formulas to recover 39**, so it was declined rather than shipped blind. The display-math splitter
+now recognises CommonMark indented code at the top level and inside nested list content, so dollar text there
+remains code. This does not remove the separately described document-health limitation for ambiguous indented
+list continuations. None of these is a regression; all predate this release.
+
+**Also in 0.3.36:**
+
+- Delayed renderer-scroll callbacks now carry their producer render identity and stale callbacks are rejected;
+  same-document reloads restore only current reading progress.
+- Exact in-range reading widths are preserved as pixels; presets and the existing settings wire shape remain
+  available.
+- Document-health banner and review-state changes are announced through Windows UI Automation exactly once.
+- Malformed review defects with no proposed delimiter fixes are rejected at the review-row boundary instead of
+  surfacing an incidental range error.
+- Applicate and its test project now explicitly target `net10.0-windows` and reference
+  `Microsoft.WindowsDesktop.App.WPF`; `.dev/` is ignored as local fixture material.
 
 ## Release Scope (v0.3.35-applicate)
 

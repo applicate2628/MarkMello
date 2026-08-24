@@ -52,7 +52,6 @@ docs/superpowers/
 .vite/
 
 # Other
-.editorconfig
 .codex-tmp/
 *.zip
 .tmp*
