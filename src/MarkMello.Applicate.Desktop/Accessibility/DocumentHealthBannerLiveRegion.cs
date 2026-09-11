@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using MarkMello.Presentation.Accessibility;
@@ -15,7 +16,9 @@ internal sealed class DocumentHealthBannerLiveRegion : IDisposable
     private readonly Border _owner;
     private readonly MainWindowViewModel _viewModel;
     private Popup? _popup;
+    private Window? _ownerWindow;
     private readonly LiveRegionAnnouncementGate _announcementGate;
+    private bool _disposed;
 
     public DocumentHealthBannerLiveRegion(
         Border owner,
@@ -35,15 +38,24 @@ internal sealed class DocumentHealthBannerLiveRegion : IDisposable
 
     public Border Owner => _owner;
 
-    public void AttachPopup(Popup popup)
+    public void AttachPopup(Popup popup, Window? ownerWindow = null)
     {
-        _popup = popup;
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _popup = popup ?? throw new ArgumentNullException(nameof(popup));
+        AttachOwnerWindow(ownerWindow ?? ResolveOwnerWindow());
         Synchronize();
     }
 
     public void Synchronize()
     {
-        var visible = _viewModel.IsDocumentHealthBannerVisible;
+        if (_disposed)
+        {
+            return;
+        }
+
+        AttachOwnerWindow(_ownerWindow ?? ResolveOwnerWindow());
+        var visible = _viewModel.IsDocumentHealthBannerVisible
+            && _ownerWindow is { IsVisible: true, WindowState: not WindowState.Minimized };
         if (!visible)
         {
             if (_popup is not null)
@@ -63,7 +75,19 @@ internal sealed class DocumentHealthBannerLiveRegion : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        AttachOwnerWindow(null);
+        if (_popup is not null)
+        {
+            _popup.IsOpen = false;
+        }
+
         _popup = null;
         _announcementGate.ClearSilently();
     }
@@ -75,6 +99,45 @@ internal sealed class DocumentHealthBannerLiveRegion : IDisposable
         {
             Synchronize();
         }
+    }
+
+    private void OnOwnerWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Window.WindowStateProperty || e.Property == Visual.IsVisibleProperty)
+        {
+            Synchronize();
+        }
+    }
+
+    private void AttachOwnerWindow(Window? ownerWindow)
+    {
+        if (ReferenceEquals(_ownerWindow, ownerWindow))
+        {
+            return;
+        }
+
+        if (_ownerWindow is not null)
+        {
+            _ownerWindow.PropertyChanged -= OnOwnerWindowPropertyChanged;
+        }
+
+        _ownerWindow = ownerWindow;
+        if (_ownerWindow is not null && !_disposed)
+        {
+            _ownerWindow.PropertyChanged += OnOwnerWindowPropertyChanged;
+        }
+    }
+
+    private Window? ResolveOwnerWindow()
+    {
+        if (TopLevel.GetTopLevel(_owner) is Window ownerWindow)
+        {
+            return ownerWindow;
+        }
+
+        return _popup?.PlacementTarget is Control placementTarget
+            ? TopLevel.GetTopLevel(placementTarget) as Window
+            : null;
     }
 
     private void ClearSilently() => _announcementGate.ClearSilently();

@@ -58,6 +58,11 @@ public sealed class DocumentHealthReviewPanelTests
         + "\n"
         + "End.\n";
 
+    private const string RepairableRangeDocument =
+        "Left (x=1), right (y=2).\n"
+        + "| 12 | (R = {\rm A) |\n"
+        + "A \beta, B \varepsilon, C {\rm D\n";
+
     // ---- What becomes a row -----------------------------------------------------------
 
     [Fact]
@@ -96,6 +101,38 @@ public sealed class DocumentHealthReviewPanelTests
     }
 
     [Fact]
+    public void RepairableRangeKindsAreReportableOnlyWhenTheyCarryFixes()
+    {
+        var result = MarkdownMathHealthAnalyzer.Analyze("(x=1) and \beta\n");
+
+        Assert.Collection(
+            result.Defects,
+            defect =>
+            {
+                Assert.Equal(MarkdownMathDefectKind.BareParenthesizedInlineMath, defect.Kind);
+                Assert.True(IsReportable(defect));
+            },
+            defect =>
+            {
+                Assert.Equal(MarkdownMathDefectKind.CorruptedLatexCommandEscape, defect.Kind);
+                Assert.True(IsReportable(defect));
+            });
+
+        foreach (var kind in new[]
+        {
+            MarkdownMathDefectKind.BareParenthesizedInlineMath,
+            MarkdownMathDefectKind.CorruptedLatexCommandEscape,
+        })
+        {
+            Assert.False(IsReportable(new MarkdownMathDefect(
+                kind,
+                LineNumber: 1,
+                JoinedLineCount: 1,
+                HasKnownCorrection: true)));
+        }
+    }
+
+    [Fact]
     public async Task RowShowsBothDelimitersTheFirstBodyLineAndElidesTheRest()
     {
         var harness = await OpenFixtureAsync();
@@ -126,6 +163,96 @@ public sealed class DocumentHealthReviewPanelTests
         }
     }
 
+    [Fact]
+    public async Task RowsPreviewEachExactRangeRepairAndEscapeRawControls()
+    {
+        var harness = await OpenRepairableRangesAsync();
+        harness.ViewModel.OpenDocumentHealthReviewCommand.Execute(null);
+
+        var rows = harness.ViewModel.DocumentHealthReviewRows;
+        Assert.Equal(6, rows.Count);
+
+        Assert.Equal(
+            new PreviewProjection(1, "Left (x=1), right (y=2).", "Left $x=1$, right (y=2)."),
+            Assert.Single(PreviewLines(rows[0])));
+        Assert.Equal(
+            new PreviewProjection(1, "Left (x=1), right (y=2).", "Left (x=1), right $y=2$."),
+            Assert.Single(PreviewLines(rows[1])));
+        Assert.Equal(
+            new PreviewProjection(2, "| 12 | (R = {\\u000Dm A) |", "| 12 | $R = {\\rm A$ |"),
+            Assert.Single(PreviewLines(rows[2])));
+
+        const string allControls = "A \\u0008eta, B \\u000Barepsilon, C {\\u000Dm D";
+        Assert.Equal(
+            new PreviewProjection(3, allControls, "A \\beta, B \\u000Barepsilon, C {\\u000Dm D"),
+            Assert.Single(PreviewLines(rows[3])));
+        Assert.Equal(
+            new PreviewProjection(3, allControls, "A \\u0008eta, B \\varepsilon, C {\\u000Dm D"),
+            Assert.Single(PreviewLines(rows[4])));
+        Assert.Equal(
+            new PreviewProjection(3, allControls, "A \\u0008eta, B \\u000Barepsilon, C {\\rm D"),
+            Assert.Single(PreviewLines(rows[5])));
+
+        Assert.All(
+            rows.SelectMany(PreviewLines),
+            preview =>
+            {
+                Assert.DoesNotContain('\b', preview.BeforeText);
+                Assert.DoesNotContain('\v', preview.BeforeText);
+                Assert.DoesNotContain('\r', preview.BeforeText);
+                Assert.DoesNotContain('\b', preview.AfterText);
+                Assert.DoesNotContain('\v', preview.AfterText);
+                Assert.DoesNotContain('\r', preview.AfterText);
+            });
+    }
+
+    [Fact]
+    public async Task SelectingOneSameLineRowChangesOnlyThatDefectsRangeWithoutSaving()
+    {
+        var harness = await OpenRepairableRangesAsync();
+        harness.ViewModel.OpenDocumentHealthReviewCommand.Execute(null);
+        foreach (var row in harness.ViewModel.DocumentHealthReviewRows)
+        {
+            row.IsIncluded = false;
+        }
+
+        harness.ViewModel.DocumentHealthReviewRows[1].IsIncluded = true;
+        var session = harness.ViewModel.EditorSession!;
+        var generationBefore = DocumentGeneration(session);
+
+        harness.ViewModel.ApplyDocumentHealthReviewCommand.Execute(null);
+
+        Assert.Equal(
+            "Left (x=1), right $y=2$.\n"
+            + "| 12 | (R = {\rm A) |\n"
+            + "A \beta, B \varepsilon, C {\rm D\n",
+            session.SourceText);
+        Assert.Equal(generationBefore, DocumentGeneration(session));
+        Assert.Empty(harness.DocumentSaver.Saves);
+    }
+
+    [Fact]
+    public async Task RepairableRangeReviewGoesStaleAndRecheckRebuildsFromTheCurrentBuffer()
+    {
+        var harness = await OpenRepairableRangesAsync();
+        harness.ViewModel.OpenDocumentHealthReviewCommand.Execute(null);
+
+        harness.ViewModel.EditorSession!.ApplyInPlaceEditToBuffer("Only (z=3).\n");
+
+        Assert.Equal(DocumentHealthReviewState.Stale, harness.ViewModel.DocumentHealthReviewState);
+        Assert.Empty(harness.ViewModel.DocumentHealthReviewRows);
+
+        harness.ViewModel.RecheckDocumentHealthReviewCommand.Execute(null);
+
+        Assert.Equal(DocumentHealthReviewState.Reviewing, harness.ViewModel.DocumentHealthReviewState);
+        var row = Assert.Single(harness.ViewModel.DocumentHealthReviewRows);
+        Assert.Equal(
+            new PreviewProjection(1, "Only (z=3).", "Only $z=3$."),
+            Assert.Single(PreviewLines(row)));
+        Assert.Equal("Only (z=3).\n", harness.ViewModel.EditorSession.SourceText);
+        Assert.Empty(harness.DocumentSaver.Saves);
+    }
+
     // ---- Atomicity ---------------------------------------------------------------------
 
     [Fact]
@@ -134,15 +261,12 @@ public sealed class DocumentHealthReviewPanelTests
         // IsReportable deliberately admits this shape by kind and joined-line span. The
         // production analyzer mints its two fixes today, but a review row cannot render
         // the named opening and closing lines when that producer contract is broken.
-        var defect = new MarkdownMathDefect(
-            MarkdownMathDefectKind.LatexDisplayMath,
-            LineNumber: 3,
-            JoinedLineCount: 3,
-            HasKnownCorrection: true);
+        var result = MarkdownMathHealthAnalyzer.Analyze("Note $a =\nb$ tail\n");
+        var defect = Assert.Single(result.Defects);
 
         var exception = Assert.Throws<ArgumentException>(() => new DocumentHealthReviewRow(
+            result,
             defect,
-            ["\\[", "E = mc^2", "\\]"],
             new LocalizationService(AppLanguage.English),
             static () => { }));
 
@@ -691,7 +815,13 @@ public sealed class DocumentHealthReviewPanelTests
         foreach (var row in harness.ViewModel.DocumentHealthReviewRows)
         {
             Assert.Contains(row.LineNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), row.AutomationName, StringComparison.Ordinal);
-            Assert.Contains("Replace the delimiters", row.AutomationName, StringComparison.Ordinal);
+            Assert.Contains("source replacement shown", row.AutomationName, StringComparison.Ordinal);
+            foreach (var preview in row.ChangedLines)
+            {
+                Assert.Contains(preview.BeforeText, row.AutomationName, StringComparison.Ordinal);
+                Assert.Contains(preview.AfterText, row.AutomationName, StringComparison.Ordinal);
+            }
+
             Assert.DoesNotContain("checkbox", row.AutomationName, StringComparison.OrdinalIgnoreCase);
         }
     }
@@ -921,6 +1051,20 @@ public sealed class DocumentHealthReviewPanelTests
         return harness;
     }
 
+    private static async Task<TestHarness> OpenRepairableRangesAsync()
+    {
+        var harness = CreateHarness();
+        var path = TempPath("health-review-range-repairs.md");
+        harness.Loader.Sources[path] = new MarkdownSource(
+            path,
+            Path.GetFileName(path),
+            RepairableRangeDocument);
+        await harness.ViewModel.OpenPathAsync(path);
+        harness.ViewModel.AnalyzeCurrentDocumentHealth();
+        Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
+        return harness;
+    }
+
     private static string TempPath(string fileName)
         => Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-review", fileName);
 
@@ -948,6 +1092,15 @@ public sealed class DocumentHealthReviewPanelTests
             ?? throw new InvalidOperationException("The review sheet holds no pin.");
     }
 
+    private static bool IsReportable(MarkdownMathDefect defect)
+    {
+        var method = typeof(MainWindowViewModel).GetMethod(
+            "IsReportable",
+            BindingFlags.Static | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("The document-health reportability owner was not found.");
+        return (bool)method.Invoke(null, [defect])!;
+    }
+
     private static int DocumentGeneration(EditorSessionViewModel session)
     {
         var property = typeof(EditorSessionViewModel).GetProperty(
@@ -956,6 +1109,11 @@ public sealed class DocumentHealthReviewPanelTests
             ?? throw new InvalidOperationException("EditorSessionViewModel.DocumentGeneration was not found.");
         return (int)property.GetValue(session)!;
     }
+
+    private static IReadOnlyList<PreviewProjection> PreviewLines(DocumentHealthReviewRow row)
+        => row.ChangedLines
+            .Select(line => new PreviewProjection(line.LineNumber, line.BeforeText, line.AfterText))
+            .ToArray();
 
     private static string ReadRepositorySource(params string[] relativeParts)
     {
@@ -990,4 +1148,6 @@ public sealed class DocumentHealthReviewPanelTests
         RecordingDocumentSaver DocumentSaver,
         LocalizationService Localization,
         MainWindowViewModel ViewModel);
+
+    private sealed record PreviewProjection(int LineNumber, string BeforeText, string AfterText);
 }

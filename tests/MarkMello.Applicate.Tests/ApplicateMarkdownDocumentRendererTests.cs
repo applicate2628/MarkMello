@@ -400,6 +400,25 @@ public sealed class ApplicateMarkdownDocumentRendererTests
         Assert.Equal("Plus $20; больше лимитов в Pro $100/$200", plain);
     }
 
+    [Fact]
+    public void RenderPreservesBothInlineMathDelimiterFormsInsideTableCells()
+    {
+        var renderer = new ApplicateMarkdownDocumentRenderer();
+
+        var document = renderer.Render("""
+            | Dollar | LaTeX |
+            | --- | --- |
+            | $x$ | \(x\) |
+            """);
+
+        var table = Assert.Single(document.Blocks.OfType<MarkdownTableBlock>());
+        Assert.Equal(2, table.Header.Count);
+        var row = Assert.Single(table.Rows);
+        Assert.Equal(2, row.Count);
+        Assert.Equal("x", Assert.IsType<MarkdownMathInline>(Assert.Single(row[0].Inlines)).Tex);
+        Assert.Equal("x", Assert.IsType<MarkdownMathInline>(Assert.Single(row[1].Inlines)).Tex);
+    }
+
     // The over-rejection guard: formulas the rejector must never claim. The first
     // six are the shapes a leading-digit or closing-digit DELIMITER clause was
     // measured to destroy (9 611 and 183 real formulas respectively), which is why

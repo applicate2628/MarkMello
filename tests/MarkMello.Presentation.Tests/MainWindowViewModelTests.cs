@@ -1960,6 +1960,33 @@ public sealed class MainWindowViewModelTests
     }
 
     [Fact]
+    public async Task DocumentHealthBannerCountsRepairableBareMathAndControlEscapes()
+    {
+        var harness = CreateHarness();
+        var path = Path.Combine(Path.GetTempPath(), "MarkMello.Tests", "health-range-repairs.md");
+        const string content =
+            "Left (x=1), right (y=2).\n"
+            + "A \beta, B \varepsilon, C {\rm D\n";
+        harness.Loader.Sources[path] = CreateSource(path, content);
+
+        var defects = MarkdownMathHealthAnalyzer.Analyze(content).Defects;
+        Assert.Equal(5, defects.Count);
+        Assert.Equal(
+            2,
+            defects.Count(defect => defect.Kind == MarkdownMathDefectKind.BareParenthesizedInlineMath));
+        Assert.Equal(
+            3,
+            defects.Count(defect => defect.Kind == MarkdownMathDefectKind.CorruptedLatexCommandEscape));
+        Assert.All(defects, defect => Assert.NotEmpty(defect.DelimiterFixes));
+
+        await harness.ViewModel.OpenPathAsync(path);
+        harness.ViewModel.AnalyzeCurrentDocumentHealth();
+
+        Assert.True(harness.ViewModel.IsDocumentHealthBannerVisible);
+        Assert.Equal(5, harness.ViewModel.DocumentMathDefectCount);
+    }
+
+    [Fact]
     public async Task DocumentHealthBannerDismissalWritesNothingAndIsPerDocument()
     {
         var harness = CreateHarness();

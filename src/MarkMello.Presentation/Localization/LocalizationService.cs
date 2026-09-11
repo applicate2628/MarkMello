@@ -261,25 +261,21 @@ public sealed class LocalizationService : ObservableObject, ILocalizationService
         // user-visible string on this surface: the check finds a format mismatch, not
         // a proven defect.
         ["DocumentHealthBannerNotice"] =
-            @"This document uses \[ … \] for display formulas instead of $$ … $$.",
+            "This document contains formula markup that MarkMello can convert for reliable rendering.",
         ["DocumentHealthBannerTooltip"] =
-            @"MarkMello renders display math written as $$ … $$. Formulas written with \[ … \] appear as plain text instead. Replacing the delimiters in the source will render them.",
+            "Review each proposed source replacement before applying it. Nothing is saved to disk automatically.",
         ["DocumentHealthDismiss"] = "Dismiss",
-        // Delimiter review sheet. Same vocabulary as the banner above and the same
-        // count-free rule: the noun is "display formula", never "defect"; the verb is
-        // "replace", taken from the banner tooltip's own final clause; and the literal
-        // delimiters survive translation untranslated. EXACTLY ONE string here takes a
-        // count -- the elided-body line -- which is why it is the only one carrying the
-        // three Russian forms below. Every other number reaches the reader as a numeral
-        // OUTSIDE a sentence, e.g. "Replace (12)", where neither language asks for
-        // grammatical agreement.
+        // Review-sheet strings stay generic across the reportable repair kinds. EXACTLY
+        // ONE string takes a count -- the elided unchanged-body line -- which is why it
+        // alone carries the three Russian forms below. Every other number reaches the
+        // reader outside a localized sentence, e.g. "Replace (12)".
         ["DocumentHealthReview"] = "Review changes…",
-        ["DocumentHealthReviewTitle"] = @"Display formulas written \[ … \]",
+        ["DocumentHealthReviewTitle"] = "Formula markup changes",
         ["DocumentHealthReviewLede"] =
-            "Replacing the delimiters lets MarkMello render them. The formula itself is not changed.",
+            "Each row shows every character it can replace. Other source text is not changed.",
         ["DocumentHealthReviewRowLine"] = "Line",
         ["DocumentHealthReviewRowAction"] =
-            "Replace the delimiters around this formula. The formula itself is not changed.",
+            "Apply the source replacement shown for this formula.",
         ["DocumentHealthReviewUnchanged"] = "unchanged",
         ["DocumentHealthReviewMoreLinesOne"] = "+ {0} more line, unchanged",
         ["DocumentHealthReviewMoreLinesFew"] = "+ {0} more lines, unchanged",
@@ -566,9 +562,9 @@ public sealed class LocalizationService : ObservableObject, ILocalizationService
         // rather than the три формы («1 формула» / «2 формулы» / «5 формул») a
         // "{0}"-substitution string cannot express.
         ["DocumentHealthBannerNotice"] =
-            @"В этом документе формулы записаны как \[ … \], а не $$ … $$.",
+            "В документе есть разметка формул, которую MarkMello может преобразовать для надёжного отображения.",
         ["DocumentHealthBannerTooltip"] =
-            @"MarkMello отображает формулы, записанные как $$ … $$. Формулы с \[ … \] показываются обычным текстом. Замените разделители в исходном файле — и они отобразятся.",
+            "Просмотрите каждую предложенную замену в исходном тексте перед применением. Автоматического сохранения на диск нет.",
         ["DocumentHealthDismiss"] = "Скрыть",
         // Follows the English entries' rule. The one counted string is the elided-body
         // line, and it carries the three forms «1 строка» / «2 строки» / «5 строк» that a
@@ -577,12 +573,12 @@ public sealed class LocalizationService : ObservableObject, ILocalizationService
         // button word for word, because naming a control the reader cannot find is worse
         // than naming none.
         ["DocumentHealthReview"] = "Посмотреть замены…",
-        ["DocumentHealthReviewTitle"] = @"Формулы, записанные как \[ … \]",
+        ["DocumentHealthReviewTitle"] = "Изменения разметки формул",
         ["DocumentHealthReviewLede"] =
-            "Замена разделителей позволит MarkMello их отобразить. Сама формула не меняется.",
+            "В каждой строке показаны все символы, которые могут быть заменены. Остальной исходный текст не меняется.",
         ["DocumentHealthReviewRowLine"] = "Строка",
         ["DocumentHealthReviewRowAction"] =
-            "Заменить разделители вокруг этой формулы. Сама формула не меняется.",
+            "Применить показанную замену в исходном тексте формулы.",
         ["DocumentHealthReviewUnchanged"] = "без изменений",
         ["DocumentHealthReviewMoreLinesOne"] = "+ ещё {0} строка, без изменений",
         ["DocumentHealthReviewMoreLinesFew"] = "+ ещё {0} строки, без изменений",

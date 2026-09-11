@@ -6,8 +6,16 @@ namespace MarkMello.Domain.Tests;
 
 public sealed class MarkdownMathHealthAnalyzerTests
 {
-    // The analyzer offers ONE class of applicable edit — a delimiter substitution on
-    // ONE line — and produces no other text. These three helpers carry the oracles the
+    private static readonly string[] ExpectedDefectKinds =
+    {
+        "WrappedInlineMath",
+        "LatexDisplayMath",
+        "BareParenthesizedInlineMath",
+        "CorruptedLatexCommandEscape",
+    };
+
+    // The analyzer offers only analyzer-minted, line-local range repairs and produces
+    // no text outside explicit application. These three helpers carry the oracles the
     // retired members used to carry, so an assertion below means what it meant before.
     //
     //   ApplyAll            — the "apply everything" convenience production
@@ -1540,15 +1548,10 @@ public sealed class MarkdownMathHealthAnalyzerTests
     }
 
     [Fact]
-    public void EachFixLineIndexIsMintedByExactlyOneDefect()
+    public void EachFixTokenIsMintedByExactlyOneDefect()
     {
-        // The invariant the per-defect guard RESTS ON. A fix is a record whose only
-        // property is LineIndex, so equality is by line: if two defects of one result
-        // could mint the same index, "was this defect's fix chosen" would be
-        // unanswerable and the guard could refuse a legal selection or admit a split
-        // one. The scanner advances strictly past every line it mints (i++ after a
-        // single-line block, i = j + 1 after a multi-line one), so it cannot happen —
-        // this holds that property over documents mixing all three minting branches.
+        // Whole-defect selection rests on unique opaque repair tokens, not on line
+        // identity: two independent repairs may legitimately share one source line.
         string[] samples =
         {
             "\\[\na = b\n\\]\n\nprose $x +\ny$ tail\n\n\\[ E = mc^2 \\]\n\n\\[\nc = d\n\\]\n",
@@ -1561,13 +1564,13 @@ public sealed class MarkdownMathHealthAnalyzerTests
         foreach (var text in samples)
         {
             var result = MarkdownMathHealthAnalyzer.Analyze(text);
-            var owners = result.Defects
-                .SelectMany(defect => defect.DelimiterFixes.Select(fix => (fix.LineIndex, defect)))
+            var fixes = result.Defects
+                .SelectMany(defect => defect.DelimiterFixes)
                 .ToArray();
 
             Assert.Equal(
-                owners.Length,
-                owners.Select(entry => entry.LineIndex).Distinct().Count());
+                fixes.Length,
+                fixes.Distinct().Count());
         }
     }
 
@@ -1791,5 +1794,182 @@ public sealed class MarkdownMathHealthAnalyzerTests
             .ToArray();
 
         Assert.Empty(exposed);
+    }
+
+    [Fact]
+    public void ReportedBareMathAndSectionTableCorruptionAreOneLineRangeRepairs()
+    {
+        var text =
+            "Из (V=...) следует условие.\n"
+            + "\n"
+            + "| Раздел | Формула |\n"
+            + "| --- | --- |\n"
+            + "| 12 | (R = {\rm A) |\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.Equal(2, result.Defects.Count);
+        Assert.All(
+            result.Defects,
+            defect => Assert.Equal("BareParenthesizedInlineMath", defect.Kind.ToString()));
+        Assert.Equal("1,5", string.Join(",", result.Defects.Select(defect => defect.LineNumber)));
+        Assert.All(result.Defects, defect => Assert.Single(defect.DelimiterFixes));
+        Assert.Equal(
+            "Из $V=...$ следует условие.\n"
+            + "\n"
+            + "| Раздел | Формула |\n"
+            + "| --- | --- |\n"
+            + "| 12 | $R = {\\rm A$ |\n",
+            ApplyAll(result));
+        Assert.Equal(text.Count(c => c == '\n'), ApplyAll(result).Count(c => c == '\n'));
+    }
+
+    [Fact]
+    public void ExactJsonEscapeControlSignaturesAreRepairedAndNearMissesAreNot()
+    {
+        var exact = "A \beta, B \varepsilon, C {\rm D\n";
+        var exactResult = MarkdownMathHealthAnalyzer.Analyze(exact);
+
+        Assert.Equal(3, exactResult.Defects.Count);
+        Assert.All(
+            exactResult.Defects,
+            defect => Assert.Equal("CorruptedLatexCommandEscape", defect.Kind.ToString()));
+        Assert.Equal("A \\beta, B \\varepsilon, C {\\rm D\n", ApplyAll(exactResult));
+
+        var nearMisses = "\betx | \varepsilox | {\r\nm | {\rx\n";
+        var nearMissResult = MarkdownMathHealthAnalyzer.Analyze(nearMisses);
+
+        Assert.False(nearMissResult.HasDefects);
+        Assert.Equal(nearMisses, ApplyAll(nearMissResult));
+    }
+
+    [Theory]
+    [InlineData("(\\alpha)", "$\\alpha$")]
+    [InlineData("(x_1)", "$x_1$")]
+    [InlineData("(x^2)", "$x^2$")]
+    [InlineData("({x})", "${x}$")]
+    [InlineData("(x=y)", "$x=y$")]
+    [InlineData("(x+y)", "$x+y$")]
+    [InlineData("(x, y)", "$x, y$")]
+    public void BareParenthesesRequireAnExplicitStrongMathWitness(string source, string expected)
+    {
+        var result = MarkdownMathHealthAnalyzer.Analyze(source);
+
+        Assert.Equal("BareParenthesizedInlineMath", Assert.Single(result.Defects).Kind.ToString());
+        Assert.Equal(expected, ApplyAll(result));
+    }
+
+    [Fact]
+    public void ProtectedMarkdownAndAmbiguousParenthesesStayByteIdentical()
+    {
+        var text =
+            "```text\n"
+            + "(x=1) \beta\n"
+            + "```\n"
+            + "\n"
+            + "    (y=2) \varepsilon\n"
+            + "Use `(z=3)` and `[label](target_(u=4))` and ![alt](image_(v=5)).\n"
+            + "[ref]: https://example.test/(w=6)\n"
+            + "Visit <https://example.test/(q=7)> now.\n"
+            + "Existing $f(x)=y$, \\(g(x)=z\\), and \\[h(x)=q\\].\n"
+            + "Ambiguous (1), (j), (z), (f), and (ordinary prose) stay prose.\n";
+
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.False(result.HasDefects);
+        Assert.Same(text, result.SourceText);
+        Assert.Equal(text, ApplyAll(result));
+    }
+
+    [Fact]
+    public void SameLineRangeRepairsAreDistinctAndIndependentlySelectable()
+    {
+        const string text = "Left (x=1), right (y=2).\n";
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var defects = result.Defects.ToArray();
+
+        Assert.Equal(2, defects.Length);
+        Assert.All(defects, defect => Assert.Equal(1, defect.LineNumber));
+        var first = Assert.Single(defects[0].DelimiterFixes);
+        var second = Assert.Single(defects[1].DelimiterFixes);
+        Assert.NotEqual(first, second);
+
+        Assert.Equal(
+            "Left $x=1$, right (y=2).\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { first }));
+        Assert.Equal(
+            "Left (x=1), right $y=2$.\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, new[] { second }));
+    }
+
+    [Fact]
+    public void SameLineForeignTokenWithDifferentRangeIdentityIsRefused()
+    {
+        var target = MarkdownMathHealthAnalyzer.Analyze("(x=1)\n");
+        var other = MarkdownMathHealthAnalyzer.Analyze("\\[x\\]\n");
+        var foreign = Assert.Single(Assert.Single(other.Defects).DelimiterFixes);
+
+        var error = Assert.Throws<ArgumentException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(target, new[] { foreign }));
+
+        Assert.Contains("not minted by this result", error.Message, StringComparison.Ordinal);
+        Assert.Equal("(x=1)\n", target.SourceText);
+    }
+
+    [Fact]
+    public void DelimiterAndControlRepairsInOneLogicalSpanAreAtomic()
+    {
+        var text = "\\[\nA = \beta\n\\]\n";
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var defect = Assert.Single(result.Defects);
+
+        Assert.Equal(MarkdownMathDefectKind.LatexDisplayMath, defect.Kind);
+        Assert.Equal(3, defect.DelimiterFixes.Count);
+        Assert.Throws<ArgumentException>(
+            () => MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(
+                result,
+                defect.DelimiterFixes.Where(fix => fix.LineIndex != 1)));
+        Assert.Equal("$$\nA = \\beta\n$$\n", ApplyAll(result));
+    }
+
+    [Fact]
+    public void RangeApplicationPreservesCrlfAndUnselectedCodeUnits()
+    {
+        const string text = "prefix (x=1) middle (y=2) suffix\r\nplain\r\n";
+        var result = MarkdownMathHealthAnalyzer.Analyze(text);
+        var second = result.Defects[1].DelimiterFixes;
+
+        Assert.Equal(
+            "prefix (x=1) middle $y=2$ suffix\r\nplain\r\n",
+            MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(result, second));
+        Assert.Same(text, result.SourceText);
+    }
+
+    [Fact]
+    public void RepairedTextFeedsTheExistingWrappedInlinePassAndIsIdempotent()
+    {
+        var text = "\\[\n$x + y\n\\]\nThen (z=1).\n";
+        var first = MarkdownMathHealthAnalyzer.Analyze(text);
+
+        Assert.DoesNotContain(
+            first.Defects,
+            defect => defect.Kind == MarkdownMathDefectKind.WrappedInlineMath);
+        var repaired = ApplyAll(first);
+        var second = MarkdownMathHealthAnalyzer.Analyze(repaired);
+
+        Assert.Equal("$$\n$x + y\n$$\nThen $z=1$.\n", repaired);
+        Assert.False(second.HasDefects);
+        Assert.Equal(repaired, ApplyAll(second));
+    }
+
+    [Fact]
+    public void PublicSurfaceAddsOnlyTheTwoReviewedDefectKinds()
+    {
+        Assert.Equal(
+            ExpectedDefectKinds,
+            Enum.GetNames<MarkdownMathDefectKind>());
+
+        Assert.Empty(typeof(MarkdownDelimiterFix).GetConstructors(
+            BindingFlags.Public | BindingFlags.Instance));
     }
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using CommunityToolkit.Mvvm.ComponentModel;
 using MarkMello.Domain.Diagnostics;
 using MarkMello.Presentation.Localization;
@@ -7,46 +8,29 @@ using MarkMello.Presentation.Localization;
 namespace MarkMello.Presentation.ViewModels;
 
 /// <summary>
-/// ONE row of the delimiter review sheet, and one row is ONE DEFECT — a whole
-/// <c>\[ … \]</c> block — never one delimiter line.
+/// ONE row of the document-health review sheet, and one row is ONE DEFECT.
 ///
-/// <para>The atomicity is measured, not preferred. A reportable defect mints exactly two
-/// fixes, its opening and its closing delimiter line, and applying one of them leaves the
-/// document holding an unmatched <c>$$</c>: measured on a synthetic two-block document,
-/// eight rendered blocks became four, with a formula, two headings and a paragraph
-/// swallowed into one code block and the rendered order no longer matching the source.
-/// <see cref="MarkdownMathHealthAnalyzer.ApplyDelimiterFixes"/> now refuses such a
-/// selection outright — this row model exists so the selection is never CONSTRUCTED in
-/// the first place. <see cref="Fixes"/> is therefore the defect's whole fix list and this
-/// type offers no way to take part of it.</para>
+/// <para><see cref="Fixes"/> is the defect's whole minted repair list. The row offers no
+/// way to take only part of it, so a delimiter pair and any control-byte repair inside the
+/// same logical formula stay atomic.</para>
 ///
-/// <para>What the row must make visible is that the BODY is untouched, and it is made
-/// visible structurally rather than by a reassuring sentence: the changed lines are
-/// exactly the first and the last, always, because those are the only two lines a
-/// reportable defect names. That is what makes the elided middle provably lossless — the
-/// summary can never hide a changed line.</para>
+/// <para>Every line named by one of those opaque tokens is shown in
+/// <see cref="ChangedLines"/> using the exact post-image returned by the Domain owner.
+/// Only unchanged display-block body lines may be summarized.</para>
 /// </summary>
 public sealed partial class DocumentHealthReviewRow : ObservableObject
 {
-    /// <summary>
-    /// What the delimiter lines become. A constant, and true for this defect shape by
-    /// construction: the multi-line branch of the scanner only mints a defect when the
-    /// opening line trims to exactly <c>\[</c> and the closing line to exactly <c>\]</c>,
-    /// so replacing the delimiter leaves the line's own indentation and nothing else.
-    /// </summary>
-    public const string ReplacementDelimiter = "$$";
-
     private readonly ILocalizationService _localization;
     private readonly Action _onIncludedChanged;
 
     internal DocumentHealthReviewRow(
+        MarkdownMathHealthResult pinnedResult,
         MarkdownMathDefect defect,
-        IReadOnlyList<string> pinnedLines,
         ILocalizationService localization,
         Action onIncludedChanged)
     {
+        ArgumentNullException.ThrowIfNull(pinnedResult);
         ArgumentNullException.ThrowIfNull(defect);
-        ArgumentNullException.ThrowIfNull(pinnedLines);
         _localization = localization ?? throw new ArgumentNullException(nameof(localization));
         _onIncludedChanged = onIncludedChanged ?? throw new ArgumentNullException(nameof(onIncludedChanged));
 
@@ -57,25 +41,84 @@ public sealed partial class DocumentHealthReviewRow : ObservableObject
                 nameof(defect));
         }
 
+        if (!pinnedResult.Defects.Any(candidate => ReferenceEquals(candidate, defect)))
+        {
+            throw new ArgumentException(
+                "A document-health review row requires a defect owned by the pinned result.",
+                nameof(defect));
+        }
+
         LineNumber = defect.LineNumber;
         Fixes = defect.DelimiterFixes;
 
-        // The extent comes from the fixes themselves, not from JoinedLineCount: the two
-        // indices ARE the delimiter lines, so the body is exactly what lies between them
-        // and needs no second derivation to disagree with.
-        var openIndex = Fixes[0].LineIndex;
-        var closeIndex = Fixes[Fixes.Count - 1].LineIndex;
+        var repairedSource = MarkdownMathHealthAnalyzer.ApplyDelimiterFixes(pinnedResult, Fixes);
+        var pinnedLines = pinnedResult.SourceText.Split('\n');
+        var repairedLines = repairedSource.Split('\n');
+        if (pinnedLines.Length != repairedLines.Length)
+        {
+            throw new ArgumentException(
+                "A document-health review repair must preserve the source line count.",
+                nameof(defect));
+        }
+
+        var changedLineIndexes = Fixes
+            .Select(fix => fix.LineIndex)
+            .Distinct()
+            .OrderBy(static index => index)
+            .ToArray();
+        var changedLines = new List<DocumentHealthReviewPreviewLine>(changedLineIndexes.Length);
+        foreach (var lineIndex in changedLineIndexes)
+        {
+            var before = ReadLine(pinnedLines, lineIndex);
+            var after = ReadLine(repairedLines, lineIndex);
+            if (lineIndex < 0
+                || lineIndex >= pinnedLines.Length
+                || string.Equals(before, after, StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    "A document-health review repair must change its named source line.",
+                    nameof(defect));
+            }
+
+            changedLines.Add(new DocumentHealthReviewPreviewLine(
+                lineIndex + 1,
+                EscapePreviewControls(before),
+                EscapePreviewControls(after)));
+        }
+
+        ChangedLines = changedLines.ToArray();
+
+        var openIndex = changedLineIndexes[0];
+        var closeIndex = changedLineIndexes[^1];
         OpeningDelimiterSource = ReadLine(pinnedLines, openIndex);
         ClosingDelimiterSource = ReadLine(pinnedLines, closeIndex);
 
-        var bodyLineCount = closeIndex - openIndex - 1;
-        HasBodyLine = bodyLineCount > 0;
-        FirstBodyLineSource = HasBodyLine ? ReadLine(pinnedLines, openIndex + 1) : string.Empty;
+        var firstUnchangedBodyIndex = -1;
+        var unchangedBodyLineCount = 0;
+        for (var lineIndex = openIndex + 1; lineIndex < closeIndex; lineIndex++)
+        {
+            if (Array.BinarySearch(changedLineIndexes, lineIndex) >= 0)
+            {
+                continue;
+            }
+
+            if (firstUnchangedBodyIndex < 0)
+            {
+                firstUnchangedBodyIndex = lineIndex;
+            }
+
+            unchangedBodyLineCount++;
+        }
+
+        HasBodyLine = firstUnchangedBodyIndex >= 0;
+        FirstBodyLineSource = HasBodyLine
+            ? EscapePreviewControls(ReadLine(pinnedLines, firstUnchangedBodyIndex))
+            : string.Empty;
 
         // "+ N more lines" counts what is NOT shown. The first body line is displayed, so
         // N is the remainder — which is also what keeps the three-line block (open, one
         // body, close) showing whole with no "+ 0 more lines" line under it.
-        HiddenBodyLineCount = HasBodyLine ? bodyLineCount - 1 : 0;
+        HiddenBodyLineCount = HasBodyLine ? unchangedBodyLineCount - 1 : 0;
     }
 
     /// <summary>1-based, the number the source editor's gutter shows.</summary>
@@ -86,6 +129,12 @@ public sealed partial class DocumentHealthReviewRow : ObservableObject
     /// them. There is deliberately no member that exposes one of them on its own.
     /// </summary>
     public IReadOnlyList<MarkdownDelimiterFix> Fixes { get; }
+
+    /// <summary>
+    /// Exact before/after source lines for every line this defect can change. Raw control
+    /// characters are escaped for display; the pinned buffer and repair tokens stay raw.
+    /// </summary>
+    public IReadOnlyList<DocumentHealthReviewPreviewLine> ChangedLines { get; }
 
     /// <summary>The opening delimiter line, verbatim, with its original indentation.</summary>
     public string OpeningDelimiterSource { get; }
@@ -134,11 +183,15 @@ public sealed partial class DocumentHealthReviewRow : ObservableObject
 
     /// <summary>
     /// The whole row as one sentence for assistive technology: which line, what changes,
-    /// and that the formula does not. Role and checked-state come from the real
-    /// <c>CheckBox</c>, so they are not restated here.
+    /// and the exact before/after source. Role and checked-state come from the real
+    /// <c>CheckBox</c>, so they are not restated here. The visual preview children are raw
+    /// accessibility nodes, making this the single announced owner of their content.
     /// </summary>
     public string AutomationName
-        => $"{LineLabel}. {_localization["DocumentHealthReviewRowAction"]}";
+        => $"{LineLabel}. {_localization["DocumentHealthReviewRowAction"]} "
+            + string.Join(
+                "; ",
+                ChangedLines.Select(line => $"{line.BeforeText} → {line.AfterText}"));
 
     internal void RaiseLocalizedBindings()
     {
@@ -148,9 +201,29 @@ public sealed partial class DocumentHealthReviewRow : ObservableObject
         OnPropertyChanged(nameof(AutomationName));
     }
 
-    // Lines come from SourceText.Split('\n'), the same split ApplyDelimiterFixes indexes
-    // into, so a CRLF document leaves a trailing '\r' on every line. It is stripped for
-    // DISPLAY only; nothing here feeds the write, which works from the pinned text.
-    private static string ReadLine(IReadOnlyList<string> lines, int index)
-        => index >= 0 && index < lines.Count ? lines[index].TrimEnd('\r') : string.Empty;
+    // Lines come from SourceText.Split('\n'), the same split the Domain line identities
+    // use. One trailing CR is the CRLF terminator and is omitted from the line preview;
+    // embedded CR bytes remain and are escaped below.
+    private static string ReadLine(string[] lines, int index)
+    {
+        if (index < 0 || index >= lines.Length)
+        {
+            return string.Empty;
+        }
+
+        var line = lines[index];
+        return line.EndsWith('\r') ? line[..^1] : line;
+    }
+
+    private static string EscapePreviewControls(string value)
+        => value
+            .Replace("\b", "\\u0008", StringComparison.Ordinal)
+            .Replace("\v", "\\u000B", StringComparison.Ordinal)
+            .Replace("\r", "\\u000D", StringComparison.Ordinal);
 }
+
+/// <summary>One exact source line before and after a single defect's repair.</summary>
+public sealed record DocumentHealthReviewPreviewLine(
+    int LineNumber,
+    string BeforeText,
+    string AfterText);

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 
 namespace MarkMello.Domain.Diagnostics;
 
@@ -23,47 +24,67 @@ public enum MarkdownMathDefectKind
     /// ChatGPT emits) instead of the <c>$$ … $$</c> the renderer understands. The
     /// renderer's display-math splitter only recognizes <c>$$</c>, so a
     /// <c>\[ … \]</c> block falls through to plain text and renders as literal
-    /// <c>\nabla \times …</c> source. This is the ONE class that carries an
-    /// applicable edit: one <see cref="MarkdownDelimiterFix"/> per delimiter line,
-    /// substituting <c>$$</c> for <c>\[</c> / <c>\]</c> on that line alone (the
-    /// formula body is never touched). Inline <c>\( … \)</c> is NOT a defect — the
-    /// renderer already accepts it.
+    /// <c>\nabla \times …</c> source. Its repair substitutes <c>$$</c> for the
+    /// bracket delimiters; exact supported control escapes inside the same logical
+    /// display span are owned by that defect. Inline <c>\( … \)</c> is not a
+    /// delimiter defect because the renderer already accepts it.
     /// </summary>
     LatexDisplayMath,
+
+    /// <summary>
+    /// A single-line parenthesized expression that has a strong mathematical witness
+    /// but no inline-math delimiters.
+    /// </summary>
+    BareParenthesizedInlineMath,
+
+    /// <summary>
+    /// One exact JSON escape control sequence that replaced the leading backslash of
+    /// a supported LaTeX command.
+    /// </summary>
+    CorruptedLatexCommandEscape,
 }
 
 /// <summary>
-/// ONE applicable edit: convert the LaTeX display-math delimiters on ONE source
-/// line to <c>$$</c>.
-///
-/// <para>The type carries a line index and NOTHING ELSE — no replacement text, no
-/// range, no length. That is the contract, not an economy. Over any set of these,
-/// <see cref="MarkdownMathHealthAnalyzer.ApplyDelimiterFixes"/>'s range is exactly
-/// "the same lines, with <c>\[</c> and <c>\]</c> replaced by <c>$$</c> on the named
-/// ones". A line join, a deletion, an insertion and arbitrary content are outside
-/// that range and cannot be brought inside it by supplying more fixes, different
-/// fixes, or a different order.</para>
+/// ONE analyzer-minted, line-local character-range repair.
 ///
 /// <para>Minted only by <see cref="MarkdownMathHealthAnalyzer"/> (the constructor is
 /// internal) and consumed only by
 /// <see cref="MarkdownMathHealthAnalyzer.ApplyDelimiterFixes"/>.</para>
 ///
-/// <para>The internal constructor does NOT make a fix un-aimable, and this type does
-/// not claim it does: a caller can synthesise a document that makes the analyzer mint
-/// a legitimate fix at any index it likes. Aiming is refused by
-/// <see cref="MarkdownMathHealthAnalyzer.ApplyDelimiterFixes"/>, which admits only
-/// fixes the SAME result minted. The constructor's job is narrower and still worth
-/// having: no caller can invent a fix out of nothing, so every fix in existence
-/// corresponds to a delimiter line in some document the analyzer actually read.</para>
+/// <para>The full token binds original start, length, source slice, replacement, and
+/// LF-based line identity. Record equality therefore distinguishes independent ranges
+/// on the same line. <see cref="MarkdownMathHealthAnalyzer.ApplyDelimiterFixes"/>
+/// admits only complete defects from the same result and validates every selected
+/// range before applying any of them.</para>
 ///
 /// <para>A record CLASS, deliberately not a <c>readonly record struct</c>: a struct
 /// always has an implicit public parameterless constructor, so <c>default</c> would be
-/// a caller-fabricated fix aimed at line 0. The only property is get-only, so
+/// a caller-fabricated fix aimed at line 0. Every property is get-only, so
 /// <c>with</c> cannot re-aim one either.</para>
 /// </summary>
 public sealed record MarkdownDelimiterFix
 {
-    internal MarkdownDelimiterFix(int lineIndex) => LineIndex = lineIndex;
+    internal MarkdownDelimiterFix(
+        int start,
+        int length,
+        string originalText,
+        string replacement,
+        int lineIndex)
+    {
+        Start = start;
+        Length = length;
+        OriginalText = originalText;
+        Replacement = replacement;
+        LineIndex = lineIndex;
+    }
+
+    internal int Start { get; }
+
+    internal int Length { get; }
+
+    internal string OriginalText { get; }
+
+    internal string Replacement { get; }
 
     /// <summary>
     /// 0-based index into <c>MarkdownMathHealthResult.SourceText.Split('\n')</c>.
@@ -80,9 +101,8 @@ public sealed record MarkdownDelimiterFix
 /// <param name="JoinedLineCount">
 /// For <see cref="MarkdownMathDefectKind.WrappedInlineMath"/>, the lines the fold
 /// spans. For <see cref="MarkdownMathDefectKind.LatexDisplayMath"/>, the lines the
-/// <c>\[ … \]</c> block spans — the multi-line branch records the span, the
-/// single-line and unterminated branches record 1. Nothing is folded in either
-/// LatexDisplayMath case; the name predates the split.
+/// <c>\[ … \]</c> block spans. The line-local repair kinds record 1. Nothing is
+/// folded by an applicable repair; the name predates the split.
 /// </param>
 /// <param name="HasKnownCorrection">
 /// True when the analyzer knows what the corrected text would be. NOT the same
@@ -133,14 +153,19 @@ public sealed record MarkdownMathHealthResult(
 }
 
 /// <summary>
-/// Detects markdown whose math will not render in MarkMello, and offers ONE class of
-/// applicable edit. Two defect classes are detected:
+/// Detects markdown whose math will not render in MarkMello and offers only strict,
+/// analyzer-minted line-local range repairs. Four defect classes are detected:
 /// <list type="bullet">
 /// <item><see cref="MarkdownMathDefectKind.LatexDisplayMath"/> — a display block
 /// written with LaTeX <c>\[ … \]</c> delimiters (the ChatGPT format) the renderer
-/// does not recognize. Each of its delimiter LINES carries a
+/// does not recognize. Its exact delimiter ranges carry a
 /// <see cref="MarkdownDelimiterFix"/>, applicable through
 /// <see cref="ApplyDelimiterFixes"/>.</item>
+/// <item><see cref="MarkdownMathDefectKind.BareParenthesizedInlineMath"/> — a
+/// single-line outer parenthesis pair with a strong mathematical witness. Its one
+/// repair replaces the pair with <c>$</c> delimiters.</item>
+/// <item><see cref="MarkdownMathDefectKind.CorruptedLatexCommandEscape"/> — one of
+/// the three exact supported control signatures. No broader mapping is inferred.</item>
 /// <item><see cref="MarkdownMathDefectKind.WrappedInlineMath"/> — an inline
 /// <c>$…$</c> span hard-wrapped across a source-line break. Reported only; it carries
 /// no fix and this type produces no text for it.</item>
@@ -148,21 +173,21 @@ public sealed record MarkdownMathHealthResult(
 ///
 /// <para>NOTHING HERE COMBINES TWO SOURCE LINES. <see cref="ApplyDelimiterFixes"/> is
 /// the only member that returns document text, its only steerable input is a set of
-/// line indices, and it scatters one line-local substitution across a
-/// <c>Split('\n')</c> it then re-joins — so its output always has the same number of
-/// newlines as its input, and each output line is a function of its own input line
-/// alone. A join has no expression on this surface. The one-click whole-document
+/// opaque tokens, and it splices validated non-overlapping ranges against the original
+/// source — so its output always has the same number of newlines as its input, and
+/// every unselected code unit remains untouched. A join has no expression on this
+/// surface. The one-click whole-document
 /// repair that used to ship here was measured at roughly one correct repair in 230
 /// over ~29,600 real documents; it is recorded in
 /// <c>work-items/decisions/2026-08-20-document-health-repair-ownership.md</c> and is
 /// not merely unused now but inexpressible.</para>
 ///
-/// <para>The <c>\[ … \]</c> scan runs first and its fixes are applied to a STAGED copy
-/// that the wrapped-inline scan then reads — pass 2 must see <c>$$</c> where the
-/// author wrote <c>\[</c>, or it starts scanning formula bodies for <c>$</c>. Both
-/// passes keep line counts (and therefore 1-based line numbers) identical, so reported
-/// defect lines refer to the caller's own text. Inline <c>\( … \)</c> is intentionally
-/// left untouched — the renderer already accepts it.</para>
+/// <para>Exact control signatures are staged first. Display and bare-parenthesis
+/// repairs are then minted around their original ranges, and the complete repair set
+/// is applied to a STAGED copy that the wrapped-inline scan reads. The staged copy is
+/// never returned: <see cref="MarkdownMathHealthResult.SourceText"/> remains the exact
+/// original instance. Every repair keeps LF count unchanged, so reported line numbers
+/// refer to the caller's own text.</para>
 ///
 /// <para>The wrapped-inline pass MIRRORS the host renderer's per-line inline-math
 /// protection
@@ -194,10 +219,9 @@ public sealed record MarkdownMathHealthResult(
 /// <para>The wrapped-inline fold is a DECISION PROCEDURE, not an edit: it accumulates
 /// the following lines only to answer "does this span ever close", and the accumulated
 /// string is never returned. Source line endings (CRLF/LF, possibly mixed) survive
-/// every path through this type, because the only text it produces comes from
-/// <see cref="ApplyDelimiterFixes"/>, which splits on <c>'\n'</c> and re-joins on
-/// <c>'\n'</c> without touching a line's trailing <c>'\r'</c>. The analyzer is pure and
-/// operates on a string; the host owns file I/O and encoding.</para>
+/// every path through this type: selected repairs contain no LF and are spliced without
+/// normalizing any unselected code unit, including CR characters. The analyzer is pure
+/// and operates on a string; the host owns file I/O and encoding.</para>
 /// </summary>
 public static class MarkdownMathHealthAnalyzer
 {
@@ -208,27 +232,41 @@ public static class MarkdownMathHealthAnalyzer
             return MarkdownMathHealthResult.Clean(text ?? string.Empty);
         }
 
-        // Pass 1: find LaTeX \[ … \] display blocks and mint their delimiter fixes.
-        var display = ScanLatexDisplayMath(text);
+        var protection = BuildProtectionMap(text);
+        var controls = ScanCorruptedLatexCommands(text, protection.Literal, protection.LineStarts);
+
+        // Pass 1: find LaTeX \[ … \] display blocks and mint their exact repairs.
+        // A control repair inside the same logical display span belongs to that defect.
+        var display = ScanLatexDisplayMath(text, controls, protection.LineStarts);
+        var local = ScanBareParenthesizedMath(
+            text,
+            protection.Literal,
+            protection.Math,
+            protection.LineStarts,
+            controls);
 
         // Pass 2 reads the text with pass 1's fixes ALREADY APPLIED, and that is
         // load-bearing rather than incidental: a \[ / \] line becomes "$$", which
         // pass 2 reads as a display-region toggle and skips. Given the ORIGINAL
         // text instead, pass 2 walks into formula bodies counting '$'. The staged
         // copy is never returned; only SourceText is.
-        var staged = display.FixLines.Count == 0
+        var stagedFixes = new List<MarkdownDelimiterFix>(display.Fixes.Count + local.Fixes.Count);
+        stagedFixes.AddRange(display.Fixes);
+        stagedFixes.AddRange(local.Fixes);
+        var staged = stagedFixes.Count == 0
             ? text
-            : ApplyLines(text, display.FixLines);
+            : ApplyRanges(text, stagedFixes);
         var inline = ScanWrappedInlineMath(staged);
 
-        // Both passes preserve line count, so their 1-based line numbers refer to
-        // the same lines. Each pass emits ascending by line, so a two-way merge is
-        // the whole ordering: ascending by LineNumber, pass 1 first at an equal line.
-        return new MarkdownMathHealthResult(MergeByLine(display.Defects, inline), text);
+        // Every pass preserves line count, so its 1-based line numbers refer to the
+        // same original lines. Stable merges keep repair defects ahead of a wrapped
+        // report at an equal line.
+        var repairs = MergeByLine(display.Defects, local.Defects);
+        return new MarkdownMathHealthResult(MergeByLine(repairs, inline), text);
     }
 
     /// <summary>
-    /// Apply a CHOSEN SUBSET of <paramref name="result"/>'s own delimiter fixes to the
+    /// Apply a CHOSEN SUBSET of <paramref name="result"/>'s own opaque range repairs to the
     /// exact text that produced them. Pure, order-independent and idempotent. The empty
     /// subset returns <c>result.SourceText</c> byte-for-byte.
     ///
@@ -236,7 +274,7 @@ public static class MarkdownMathHealthAnalyzer
     /// <see cref="MarkdownMathDefect.DelimiterFixes"/> are applied all or none: a
     /// selection holding SOME BUT NOT ALL of one defect's fixes throws
     /// <see cref="ArgumentException"/> naming that defect's line. A multi-line
-    /// <c>\[ … \]</c> block is one defect carrying two fixes, and applying one of them
+    /// <c>\[ … \]</c> block is one defect carrying at least two fixes, and applying only part
     /// leaves an unmatched <c>$$</c> that the renderer reads as an opening toggle,
     /// swallowing the content after it — measured, a five-block document rendering as
     /// three. Choosing one whole block and declining another is untouched and is the
@@ -248,9 +286,8 @@ public static class MarkdownMathHealthAnalyzer
     /// <c>result.Defects[].DelimiterFixes</c>. A fix minted for a DIFFERENT document is
     /// a legitimate instance and would otherwise be accepted here; measured, that lands
     /// a substitution inside a fenced code block pass 1 deliberately protects.
-    /// Membership is by VALUE, which is sufficient and is the point: a foreign fix
-    /// naming an index this result also minted performs the identical substitution, so
-    /// it is not a distinct outcome to defend against.</para>
+    /// Membership is by the full token value, so a foreign repair sharing only a line
+    /// identity cannot select a different range or replacement.</para>
     ///
     /// <para>Refusal is loud. A fix outside that set throws
     /// <see cref="ArgumentException"/> naming the offending <c>LineIndex</c>; a null
@@ -258,9 +295,9 @@ public static class MarkdownMathHealthAnalyzer
     /// neither can arise from document content, user input or the environment — and
     /// throwing is this layer's established idiom for a violated contract. Silently
     /// skipping would leave the caller unable to tell "all applied" from "some dropped",
-    /// which is the failure this contract exists to prevent. An out-of-range index needs
-    /// no separate rule: it can never have been minted. Nothing is applied unless every
-    /// chosen fix passes.</para>
+    /// which is the failure this contract exists to prevent. Bounds, LF-line identity,
+    /// original source slice, uniqueness, overlap, and newline-free replacement are all
+    /// checked before anything is applied.</para>
     /// </summary>
     public static string ApplyDelimiterFixes(
         MarkdownMathHealthResult result,
@@ -274,11 +311,15 @@ public static class MarkdownMathHealthAnalyzer
         {
             foreach (var fix in defect.DelimiterFixes)
             {
-                minted.Add(fix);
+                if (!minted.Add(fix))
+                {
+                    throw new ArgumentException(
+                        $"Repair token at line index {fix.LineIndex} is owned by more than one defect.",
+                        nameof(result));
+                }
             }
         }
 
-        var indices = new List<int>();
         var selected = new HashSet<MarkdownDelimiterFix>();
         foreach (var fix in chosen)
         {
@@ -297,13 +338,15 @@ public static class MarkdownMathHealthAnalyzer
                     nameof(chosen));
             }
 
-            indices.Add(fix.LineIndex);
             selected.Add(fix);
         }
 
         RequireWholeDefects(result, selected, nameof(chosen));
+        ValidateRepairRanges(result.SourceText, selected, nameof(chosen));
 
-        return ApplyLines(result.SourceText, indices);
+        return selected.Count == 0
+            ? result.SourceText
+            : ApplyRanges(result.SourceText, selected);
     }
 
     /// <summary>
@@ -330,11 +373,9 @@ public static class MarkdownMathHealthAnalyzer
     /// contract — a reviewer accepting one formula and declining the next — and it is
     /// untouched. Only partial application WITHIN one defect becomes inadmissible.</para>
     ///
-    /// <para>Attribution is unambiguous because a line index is minted by exactly one
-    /// defect: <see cref="ScanLatexDisplayMath"/> advances strictly past every line it
-    /// mints (<c>i++</c> after a single-line block, <c>i = j + 1</c> after a multi-line
-    /// one), so no line is a minting site twice and no fix VALUE — equality here is by
-    /// <c>LineIndex</c>, this being a record — belongs to two defects at once.</para>
+    /// <para>Attribution is unambiguous because a full repair token is minted by exactly
+    /// one defect. Independent tokens may share a line, but equality includes their
+    /// original range and replacement as well as LF-based line identity.</para>
     ///
     /// <para>Like the membership check above, this is a programmer error rather than an
     /// environmental one: the caller chose the set. It throws for the same reason and in
@@ -388,23 +429,79 @@ public static class MarkdownMathHealthAnalyzer
     }
 
     /// <summary>
-    /// The ONE substitution core. For each named 0-based line index, replace that
-    /// line's LaTeX display delimiters and nothing else, then re-join.
-    ///
-    /// <para>Every output element is a function of its OWN input element, and neither
-    /// <c>\[</c> nor <c>\]</c> nor <c>$$</c> contains a <c>'\n'</c>, so the output
-    /// carries exactly as many newlines as the input. Both callers pass indices that
-    /// were minted against <paramref name="text"/>, so every index is in range.</para>
+    /// The ONE substitution core. Repairs are applied against the original source in
+    /// ascending range order; no repaired offset is ever used to locate a later range.
     /// </summary>
-    private static string ApplyLines(string text, List<int> lineIndices)
+    private static string ApplyRanges(
+        string text,
+        IEnumerable<MarkdownDelimiterFix> repairs)
     {
-        var lines = text.Split('\n');
-        foreach (var index in lineIndices)
+        var ordered = new List<MarkdownDelimiterFix>(repairs);
+        ordered.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+
+        var capacity = text.Length;
+        foreach (var repair in ordered)
         {
-            lines[index] = ConvertLatexDelimiters(lines[index]);
+            capacity += repair.Replacement.Length - repair.Length;
         }
 
-        return string.Join("\n", lines);
+        var builder = new StringBuilder(Math.Max(0, capacity));
+        var cursor = 0;
+        foreach (var repair in ordered)
+        {
+            builder.Append(text, cursor, repair.Start - cursor);
+            builder.Append(repair.Replacement);
+            cursor = repair.Start + repair.Length;
+        }
+
+        builder.Append(text, cursor, text.Length - cursor);
+        return builder.ToString();
+    }
+
+    private static void ValidateRepairRanges(
+        string text,
+        HashSet<MarkdownDelimiterFix> repairs,
+        string parameterName)
+    {
+        var ordered = new List<MarkdownDelimiterFix>(repairs);
+        ordered.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+
+        var previousEnd = 0;
+        foreach (var repair in ordered)
+        {
+            if (repair.Start < 0
+                || repair.Length <= 0
+                || repair.Start > text.Length - repair.Length
+                || repair.OriginalText.Length != repair.Length
+                || repair.OriginalText.Contains('\n', StringComparison.Ordinal)
+                || repair.Replacement.Contains('\n', StringComparison.Ordinal)
+                || !text.AsSpan(repair.Start, repair.Length).SequenceEqual(repair.OriginalText.AsSpan()))
+            {
+                throw new ArgumentException(
+                    $"Repair token at line index {repair.LineIndex} is not a valid range in this result's source text.",
+                    parameterName);
+            }
+
+            var actualLineIndex = 0;
+            for (var i = 0; i < repair.Start; i++)
+            {
+                if (text[i] == '\n')
+                {
+                    actualLineIndex++;
+                }
+            }
+
+            if (actualLineIndex != repair.LineIndex
+                || (repair.Start > 0 && text[repair.Start - 1] == '\r' && text[repair.Start] == '\n')
+                || repair.Start < previousEnd)
+            {
+                throw new ArgumentException(
+                    $"Repair token at line index {repair.LineIndex} overlaps another repair or has the wrong LF line identity.",
+                    parameterName);
+            }
+
+            previousEnd = repair.Start + repair.Length;
+        }
     }
 
     /// <summary>
@@ -442,15 +539,17 @@ public static class MarkdownMathHealthAnalyzer
     }
 
     /// <summary>
-    /// Pass 1 — find LaTeX <c>\[ … \]</c> display blocks (ChatGPT format) and mint one
-    /// <see cref="MarkdownDelimiterFix"/> per delimiter LINE. Produces no text: the
-    /// formula body is never named by a fix, so it cannot be altered. Fenced code,
-    /// indented code and existing <c>$$ … $$</c> display regions are skipped and mint
-    /// nothing. Inline <c>\( … \)</c> is left untouched (the renderer accepts it).
-    /// <para>The returned <c>FixLines</c> is the union of every minted fix's index, in
-    /// ascending order — the exact set <see cref="Analyze"/> stages for pass 2.</para>
+    /// Pass 1 — find LaTeX <c>\[ … \]</c> display blocks (ChatGPT format) and mint
+    /// exact delimiter ranges. A supported control repair inside that logical span is
+    /// attached to the same defect so selection cannot split them. Fenced code,
+    /// indented code and existing <c>$$ … $$</c> display regions are skipped.
+    /// <para>The returned fixes are the exact set <see cref="Analyze"/> stages for the
+    /// wrapped-inline pass.</para>
     /// </summary>
-    private static (List<MarkdownMathDefect> Defects, List<int> FixLines) ScanLatexDisplayMath(string text)
+    private static (List<MarkdownMathDefect> Defects, List<MarkdownDelimiterFix> Fixes) ScanLatexDisplayMath(
+        string text,
+        List<PendingControlRepair> controls,
+        List<int> lineStarts)
     {
         var lines = new List<string>(text.Split('\n'));
 
@@ -461,7 +560,7 @@ public static class MarkdownMathHealthAnalyzer
         var isIndentedCode = MarkIndentedCode(lines);
 
         var defects = new List<MarkdownMathDefect>();
-        var fixLines = new List<int>();
+        var allFixes = new List<MarkdownDelimiterFix>();
 
         var inFence = false;
         var fenceMarker = string.Empty;
@@ -509,40 +608,50 @@ public static class MarkdownMathHealthAnalyzer
             // Single-line \[ … \]: one delimiter line, so one fix.
             if (IsSingleLineLatexDisplay(trimmed))
             {
+                var start = lineStarts[i] + FindTrimmedStart(line);
+                var containedControls = ClaimControls(controls, start, start + trimmed.Length);
+                var corrected = ApplyContainedRepairs(text, start, trimmed.Length, containedControls);
+                var replacement = "$$" + corrected[2..^2] + "$$";
+                var fix = CreateFix(text, start, trimmed.Length, replacement, i);
                 defects.Add(new MarkdownMathDefect(
                     MarkdownMathDefectKind.LatexDisplayMath,
                     i + 1,
                     1,
                     HasKnownCorrection: true)
                 {
-                    DelimiterFixes = new[] { new MarkdownDelimiterFix(i) },
+                    DelimiterFixes = new[] { fix },
                 });
-                fixLines.Add(i);
+                allFixes.Add(fix);
                 i++;
                 continue;
             }
 
-            // Multi-line \[ open: find its matching \] close and mint a fix for each
-            // of the two delimiter lines. The body between them is named by neither.
+            // Multi-line \[ open: find its matching \] close and keep delimiter plus
+            // supported control repairs under one whole-defect selection.
             if (trimmed == @"\[")
             {
                 var close = FindLatexDisplayClose(lines, i + 1);
                 if (close is { } j)
                 {
+                    var openStart = lineStarts[i] + FindTrimmedStart(line);
+                    var closeStart = lineStarts[j] + FindTrimmedStart(lines[j]);
+                    var fixes = new List<MarkdownDelimiterFix>
+                    {
+                        CreateFix(text, openStart, 2, "$$", i),
+                    };
+                    fixes.AddRange(ClaimControls(controls, openStart, closeStart + 2));
+                    fixes.Add(CreateFix(text, closeStart, 2, "$$", j));
+                    fixes.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+
                     defects.Add(new MarkdownMathDefect(
                         MarkdownMathDefectKind.LatexDisplayMath,
                         i + 1,
                         j - i + 1,
                         HasKnownCorrection: true)
                     {
-                        DelimiterFixes = new[]
-                        {
-                            new MarkdownDelimiterFix(i),
-                            new MarkdownDelimiterFix(j),
-                        },
+                        DelimiterFixes = fixes,
                     });
-                    fixLines.Add(i);
-                    fixLines.Add(j);
+                    allFixes.AddRange(fixes);
                     i = j + 1;
                     continue;
                 }
@@ -561,7 +670,7 @@ public static class MarkdownMathHealthAnalyzer
             i++;
         }
 
-        return (defects, fixLines);
+        return (defects, allFixes);
     }
 
     /// <summary>
@@ -574,11 +683,684 @@ public static class MarkdownMathHealthAnalyzer
             && trimmed.StartsWith(@"\[", StringComparison.Ordinal)
             && trimmed.EndsWith(@"\]", StringComparison.Ordinal);
 
-    /// <summary>Replace the <c>\[</c> and <c>\]</c> on a single line with <c>$$</c>.</summary>
-    private static string ConvertLatexDelimiters(string line)
-        => line
-            .Replace(@"\[", "$$", StringComparison.Ordinal)
-            .Replace(@"\]", "$$", StringComparison.Ordinal);
+    private sealed class PendingControlRepair
+    {
+        internal PendingControlRepair(MarkdownDelimiterFix fix) => Fix = fix;
+
+        internal MarkdownDelimiterFix Fix { get; }
+
+        internal bool Claimed { get; set; }
+    }
+
+    private readonly record struct ProtectionMap(
+        bool[] Literal,
+        bool[] Math,
+        List<int> LineStarts);
+
+    private static ProtectionMap BuildProtectionMap(string text)
+    {
+        var lines = new List<string>(text.Split('\n'));
+        var lineStarts = GetLineStarts(lines);
+        var literal = new bool[text.Length];
+        var indented = MarkIndentedCode(lines);
+        var inFence = false;
+        var fenceMarker = string.Empty;
+
+        for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
+        {
+            var line = lines[lineIndex];
+            var start = lineStarts[lineIndex];
+            var end = start + line.Length;
+            var wasInFence = inFence;
+            var isFenceMarker = TryToggleFence(line.Trim(), ref inFence, ref fenceMarker);
+            if (wasInFence || isFenceMarker || inFence || indented[lineIndex])
+            {
+                MarkRange(literal, start, end);
+                continue;
+            }
+
+            MarkReferenceDestination(line, start, literal);
+            MarkInlineCode(line, start, literal);
+            MarkLinkDestinations(line, start, literal);
+            MarkAutolinks(line, start, literal);
+        }
+
+        var math = new bool[text.Length];
+        MarkExistingMath(text, literal, math);
+        return new ProtectionMap(literal, math, lineStarts);
+    }
+
+    private static List<int> GetLineStarts(List<string> lines)
+    {
+        var starts = new List<int>(lines.Count);
+        var offset = 0;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            starts.Add(offset);
+            offset += lines[i].Length;
+            if (i + 1 < lines.Count)
+            {
+                offset++;
+            }
+        }
+
+        return starts;
+    }
+
+    private static void MarkReferenceDestination(string line, int lineStart, bool[] literal)
+    {
+        var i = 0;
+        while (i < line.Length && i < 4 && line[i] == ' ')
+        {
+            i++;
+        }
+
+        if (i > 3 || i >= line.Length || line[i] != '[')
+        {
+            return;
+        }
+
+        var close = line.IndexOf(']', i + 1);
+        if (close < 0 || close + 1 >= line.Length || line[close + 1] != ':')
+        {
+            return;
+        }
+
+        var destination = close + 2;
+        while (destination < line.Length && line[destination] is ' ' or '\t')
+        {
+            destination++;
+        }
+
+        MarkRange(literal, lineStart + destination, lineStart + line.Length);
+    }
+
+    private static void MarkInlineCode(string line, int lineStart, bool[] literal)
+    {
+        var i = 0;
+        while (i < line.Length)
+        {
+            if (line[i] != '`' || literal[lineStart + i])
+            {
+                i++;
+                continue;
+            }
+
+            var runLength = 1;
+            while (i + runLength < line.Length && line[i + runLength] == '`')
+            {
+                runLength++;
+            }
+
+            var marker = new string('`', runLength);
+            var close = line.IndexOf(marker, i + runLength, StringComparison.Ordinal);
+            var end = close < 0 ? line.Length : close + runLength;
+            MarkRange(literal, lineStart + i, lineStart + end);
+            i = end;
+        }
+    }
+
+    private static void MarkLinkDestinations(string line, int lineStart, bool[] literal)
+    {
+        for (var i = 0; i < line.Length; i++)
+        {
+            if (line[i] != ']' || literal[lineStart + i])
+            {
+                continue;
+            }
+
+            var open = i + 1;
+            while (open < line.Length && line[open] is ' ' or '\t')
+            {
+                open++;
+            }
+
+            if (open >= line.Length || line[open] != '(')
+            {
+                continue;
+            }
+
+            var depth = 1;
+            var close = open + 1;
+            while (close < line.Length && depth > 0)
+            {
+                if (line[close] == '\\')
+                {
+                    close += 2;
+                    continue;
+                }
+
+                if (line[close] == '(')
+                {
+                    depth++;
+                }
+                else if (line[close] == ')')
+                {
+                    depth--;
+                }
+
+                close++;
+            }
+
+            MarkRange(literal, lineStart + open, lineStart + Math.Min(close, line.Length));
+            i = Math.Max(i, close - 1);
+        }
+    }
+
+    private static void MarkAutolinks(string line, int lineStart, bool[] literal)
+    {
+        for (var i = 0; i < line.Length; i++)
+        {
+            if (line[i] != '<' || literal[lineStart + i])
+            {
+                continue;
+            }
+
+            var close = line.IndexOf('>', i + 1);
+            if (close < 0)
+            {
+                return;
+            }
+
+            var body = line.AsSpan(i + 1, close - i - 1);
+            if (!body.Contains(' ') && (body.Contains(':') || body.Contains('@')))
+            {
+                MarkRange(literal, lineStart + i, lineStart + close + 1);
+                i = close;
+            }
+        }
+    }
+
+    private static void MarkExistingMath(string text, bool[] literal, bool[] math)
+    {
+        var i = 0;
+        while (i < text.Length)
+        {
+            if (literal[i])
+            {
+                i++;
+                continue;
+            }
+
+            if (text[i] == '\\'
+                && i + 1 < text.Length
+                && text[i + 1] is '(' or '['
+                && !IsEscaped(text, i))
+            {
+                var closing = text[i + 1] == '(' ? @"\)" : @"\]";
+                var limit = text[i + 1] == '(' ? IndexOfLineFeed(text, i + 2) : text.Length;
+                var close = FindUnprotected(text, closing, i + 2, limit, literal);
+                var end = close < 0 ? limit : close + closing.Length;
+                MarkRange(math, i, end);
+                i = end;
+                continue;
+            }
+
+            if (text[i] != '$' || IsEscaped(text, i))
+            {
+                i++;
+                continue;
+            }
+
+            var marker = i + 1 < text.Length && text[i + 1] == '$' ? "$$" : "$";
+            var searchStart = i + marker.Length;
+            var limitIndex = marker.Length == 2 ? text.Length : IndexOfLineFeed(text, searchStart);
+            var closeIndex = FindUnprotected(text, marker, searchStart, limitIndex, literal);
+            var endIndex = closeIndex < 0 ? limitIndex : closeIndex + marker.Length;
+            MarkRange(math, i, endIndex);
+            i = endIndex;
+        }
+    }
+
+    private static int IndexOfLineFeed(string text, int start)
+    {
+        var lineFeed = text.IndexOf('\n', start);
+        return lineFeed < 0 ? text.Length : lineFeed;
+    }
+
+    private static int FindUnprotected(
+        string text,
+        string value,
+        int start,
+        int limit,
+        bool[] literal)
+    {
+        for (var i = start; i <= limit - value.Length; i++)
+        {
+            if (!literal[i]
+                && !IsEscaped(text, i)
+                && text.AsSpan(i, value.Length).SequenceEqual(value.AsSpan()))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsEscaped(string text, int index)
+    {
+        var backslashes = 0;
+        for (var i = index - 1; i >= 0 && text[i] == '\\'; i--)
+        {
+            backslashes++;
+        }
+
+        return (backslashes & 1) != 0;
+    }
+
+    private static void MarkRange(bool[] mask, int start, int end)
+    {
+        for (var i = Math.Max(0, start); i < Math.Min(mask.Length, end); i++)
+        {
+            mask[i] = true;
+        }
+    }
+
+    private static List<PendingControlRepair> ScanCorruptedLatexCommands(
+        string text,
+        bool[] literal,
+        List<int> lineStarts)
+    {
+        var repairs = new List<PendingControlRepair>();
+        var i = 0;
+        while (i < text.Length)
+        {
+            if (literal[i])
+            {
+                i++;
+                continue;
+            }
+
+            var length = 0;
+            string? replacement = null;
+            if (Matches(text, i, "\u0008eta"))
+            {
+                length = 4;
+                replacement = @"\beta";
+            }
+            else if (Matches(text, i, "\u000Barepsilon"))
+            {
+                length = 10;
+                replacement = @"\varepsilon";
+            }
+            else if (Matches(text, i, "{\u000Dm"))
+            {
+                length = 3;
+                replacement = @"{\rm";
+            }
+
+            if (replacement is null)
+            {
+                i++;
+                continue;
+            }
+
+            var lineIndex = FindLineIndex(lineStarts, i);
+            repairs.Add(new PendingControlRepair(
+                CreateFix(text, i, length, replacement, lineIndex)));
+            i += length;
+        }
+
+        return repairs;
+    }
+
+    private static bool Matches(string text, int start, string value)
+        => start <= text.Length - value.Length
+            && text.AsSpan(start, value.Length).SequenceEqual(value.AsSpan());
+
+    private static (
+        List<MarkdownMathDefect> Defects,
+        List<MarkdownDelimiterFix> Fixes) ScanBareParenthesizedMath(
+            string text,
+            bool[] literal,
+            bool[] math,
+            List<int> lineStarts,
+            List<PendingControlRepair> controls)
+    {
+        var lines = new List<string>(text.Split('\n'));
+        var defects = new List<MarkdownMathDefect>();
+
+        for (var lineIndex = 0; lineIndex < lines.Count; lineIndex++)
+        {
+            var lineStart = lineStarts[lineIndex];
+            var lineEnd = lineStart + lines[lineIndex].Length;
+            if (lineEnd > lineStart
+                && text[lineEnd - 1] == '\r'
+                && lineEnd < text.Length
+                && text[lineEnd] == '\n')
+            {
+                lineEnd--;
+            }
+
+            var i = lineStart;
+            while (i < lineEnd)
+            {
+                if (text[i] != '(' || literal[i] || math[i])
+                {
+                    i++;
+                    continue;
+                }
+
+                var close = FindOuterParenthesisClose(text, i, lineEnd, literal, math, out var protectedContent);
+                if (close < 0)
+                {
+                    i++;
+                    continue;
+                }
+
+                var containedControls = GetUnclaimedControls(controls, i, close + 1);
+                var corrected = ApplyContainedRepairs(text, i, close - i + 1, containedControls);
+                if (!protectedContent && HasStrongMathWitness(corrected.AsSpan(1, corrected.Length - 2)))
+                {
+                    foreach (var control in controls)
+                    {
+                        if (containedControls.Contains(control.Fix))
+                        {
+                            control.Claimed = true;
+                        }
+                    }
+
+                    var replacement = "$" + corrected[1..^1] + "$";
+                    var fix = CreateFix(text, i, close - i + 1, replacement, lineIndex);
+                    defects.Add(new MarkdownMathDefect(
+                        MarkdownMathDefectKind.BareParenthesizedInlineMath,
+                        lineIndex + 1,
+                        1,
+                        HasKnownCorrection: true)
+                    {
+                        DelimiterFixes = new[] { fix },
+                    });
+                }
+
+                i = close + 1;
+            }
+        }
+
+        foreach (var control in controls)
+        {
+            if (control.Claimed)
+            {
+                continue;
+            }
+
+            defects.Add(new MarkdownMathDefect(
+                MarkdownMathDefectKind.CorruptedLatexCommandEscape,
+                control.Fix.LineNumber,
+                1,
+                HasKnownCorrection: true)
+            {
+                DelimiterFixes = new[] { control.Fix },
+            });
+        }
+
+        defects.Sort(static (left, right) =>
+        {
+            var byLine = left.LineNumber.CompareTo(right.LineNumber);
+            if (byLine != 0)
+            {
+                return byLine;
+            }
+
+            return left.DelimiterFixes[0].Start.CompareTo(right.DelimiterFixes[0].Start);
+        });
+
+        var fixes = new List<MarkdownDelimiterFix>();
+        foreach (var defect in defects)
+        {
+            fixes.AddRange(defect.DelimiterFixes);
+        }
+
+        return (defects, fixes);
+    }
+
+    private static int FindOuterParenthesisClose(
+        string text,
+        int open,
+        int lineEnd,
+        bool[] literal,
+        bool[] math,
+        out bool protectedContent)
+    {
+        protectedContent = false;
+        var depth = 1;
+        for (var i = open + 1; i < lineEnd; i++)
+        {
+            if (literal[i] || math[i])
+            {
+                protectedContent = true;
+                continue;
+            }
+
+            if (text[i] == '(')
+            {
+                depth++;
+            }
+            else if (text[i] == ')' && --depth == 0)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool HasStrongMathWitness(ReadOnlySpan<char> content)
+    {
+        content = Trim(content);
+        if (content.IsEmpty)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < content.Length; i++)
+        {
+            var c = content[i];
+            if ((c == '\\' && i + 1 < content.Length && char.IsLetter(content[i + 1]))
+                || c is '_' or '^' or '{' or '}'
+                || c is '=' or '<' or '>' or '≤' or '≥' or '≈' or '≠' or '∝')
+            {
+                return true;
+            }
+
+            if (c is '+' or '-' or '*' or '/' or '×' or '÷' or '±' or '·')
+            {
+                if (HasMathAtom(content[..i], fromEnd: true)
+                    && HasMathAtom(content[(i + 1)..], fromEnd: false))
+                {
+                    return true;
+                }
+            }
+        }
+
+        var comma = content.IndexOf(',');
+        if (comma < 0)
+        {
+            return false;
+        }
+
+        var partStart = 0;
+        var partCount = 0;
+        while (partStart <= content.Length)
+        {
+            var relativeComma = content[partStart..].IndexOf(',');
+            var partEnd = relativeComma < 0 ? content.Length : partStart + relativeComma;
+            if (!IsCommaMathAtom(Trim(content[partStart..partEnd])))
+            {
+                return false;
+            }
+
+            partCount++;
+            if (relativeComma < 0)
+            {
+                break;
+            }
+
+            partStart = partEnd + 1;
+        }
+
+        return partCount >= 2;
+    }
+
+    private static bool HasMathAtom(ReadOnlySpan<char> side, bool fromEnd)
+    {
+        side = Trim(side);
+        if (side.IsEmpty)
+        {
+            return false;
+        }
+
+        var count = 0;
+        if (fromEnd)
+        {
+            for (var i = side.Length - 1; i >= 0 && char.IsLetterOrDigit(side[i]); i--)
+            {
+                count++;
+            }
+        }
+        else
+        {
+            while (count < side.Length && char.IsLetterOrDigit(side[count]))
+            {
+                count++;
+            }
+        }
+
+        return count == 1 || (count > 0 && AllDigits(fromEnd ? side[^count..] : side[..count]));
+    }
+
+    private static bool IsCommaMathAtom(ReadOnlySpan<char> atom)
+        => atom.Length == 1 && char.IsLetterOrDigit(atom[0]);
+
+    private static bool AllDigits(ReadOnlySpan<char> value)
+    {
+        foreach (var c in value)
+        {
+            if (!char.IsDigit(c))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static ReadOnlySpan<char> Trim(ReadOnlySpan<char> value)
+    {
+        var start = 0;
+        while (start < value.Length && char.IsWhiteSpace(value[start]))
+        {
+            start++;
+        }
+
+        var end = value.Length;
+        while (end > start && char.IsWhiteSpace(value[end - 1]))
+        {
+            end--;
+        }
+
+        return value[start..end];
+    }
+
+    private static List<MarkdownDelimiterFix> ClaimControls(
+        List<PendingControlRepair> controls,
+        int start,
+        int end)
+    {
+        var claimed = GetUnclaimedControls(controls, start, end);
+        foreach (var control in controls)
+        {
+            if (claimed.Contains(control.Fix))
+            {
+                control.Claimed = true;
+            }
+        }
+
+        return claimed;
+    }
+
+    private static List<MarkdownDelimiterFix> GetUnclaimedControls(
+        List<PendingControlRepair> controls,
+        int start,
+        int end)
+    {
+        var contained = new List<MarkdownDelimiterFix>();
+        foreach (var control in controls)
+        {
+            var fix = control.Fix;
+            if (!control.Claimed && fix.Start >= start && fix.Start + fix.Length <= end)
+            {
+                contained.Add(fix);
+            }
+        }
+
+        return contained;
+    }
+
+    private static string ApplyContainedRepairs(
+        string text,
+        int start,
+        int length,
+        List<MarkdownDelimiterFix> repairs)
+    {
+        if (repairs.Count == 0)
+        {
+            return text.Substring(start, length);
+        }
+
+        repairs.Sort(static (left, right) => left.Start.CompareTo(right.Start));
+        var builder = new StringBuilder(length);
+        var cursor = start;
+        var end = start + length;
+        foreach (var repair in repairs)
+        {
+            builder.Append(text, cursor, repair.Start - cursor);
+            builder.Append(repair.Replacement);
+            cursor = repair.Start + repair.Length;
+        }
+
+        builder.Append(text, cursor, end - cursor);
+        return builder.ToString();
+    }
+
+    private static MarkdownDelimiterFix CreateFix(
+        string text,
+        int start,
+        int length,
+        string replacement,
+        int lineIndex)
+        => new(start, length, text.Substring(start, length), replacement, lineIndex);
+
+    private static int FindLineIndex(List<int> lineStarts, int position)
+    {
+        var low = 0;
+        var high = lineStarts.Count - 1;
+        while (low <= high)
+        {
+            var middle = low + ((high - low) / 2);
+            if (lineStarts[middle] <= position)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle - 1;
+            }
+        }
+
+        return Math.Max(0, high);
+    }
+
+    private static int FindTrimmedStart(string line)
+    {
+        var start = 0;
+        while (start < line.Length && char.IsWhiteSpace(line[start]))
+        {
+            start++;
+        }
+
+        return start;
+    }
 
     /// <summary>
     /// Index of the line that closes a <c>\[</c> display block (a line that is

@@ -69,6 +69,18 @@ This fork keeps upstream MarkMello source files unchanged. Fork-specific behavio
   - **`layout-ready` does not mean the document has settled.** It means the *initially visible* math reached a terminal state **or a 1200 ms timeout expired**, fonts were awaited for at most 250 ms, and two frames were awaited or a 120 ms fallback fired. Mermaid and syntax highlighting are explicitly deferred past it — for documents that contain them the host holds the reveal separately, on `post-ready-enhancements-complete`; for documents that do not, the reveal happens on `layout-ready` alone.
 - The document body's own hide is the host's shield, so the minimap's cloned `.mm-document` subtree is unaffected either way; the clone always renders at full opacity inside the minimap container.
 
+## Release Scope (v0.3.37-applicate)
+
+This hotfix expands the reviewed math-repair flow without making it automatic. It now safely recognizes
+strictly formed bare parenthesized formulas and the three validated forms of decoded escape corruption.
+Every proposed repair remains previewed and individually selectable, stays unsaved until the reader saves,
+and preserves code, links, ordinary prose, and ambiguous single atoms.
+
+Correctly delimited math inside table cells is now pinned as valid and is never offered as corruption. A
+section 12-style embedded carriage return no longer splits a table row after repair. The repair banner now
+closes and stops announcing while the window is minimized, then returns once when the window is restored.
+The update was validated with targeted repair, table-rendering, and window-state checks.
+
 ## Release Scope (v0.3.36-applicate)
 
 Every fix below was found by rendering two documents a reader actually opened and then reading the output.

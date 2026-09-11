@@ -487,6 +487,132 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
     }
 
     [Fact]
+    public async Task VisibleBannerClosesAndClearsOnMinimizeThenPublishesCurrentTextOnceOnRestore()
+    {
+        await WithSheetAsync(wired =>
+        {
+            using var banner = BuildOwnedBanner(wired);
+            var initialText = wired.ViewModel.DocumentHealthBannerText;
+            Assert.True(banner.Popup.IsOpen);
+            Assert.Equal([(initialText, DocumentHealthBannerLiveRegion.ActivityId)], banner.Sink.Messages);
+
+            wired.Window.WindowState = WindowState.Minimized;
+            Pump();
+
+            Assert.False(banner.Popup.IsOpen);
+            Assert.Single(banner.Sink.Messages);
+
+            // Re-publishing the SAME text after restore proves minimization cleared the
+            // announcement gate rather than merely hiding the popup shell.
+            wired.Window.WindowState = WindowState.Normal;
+            Pump();
+
+            Assert.True(banner.Popup.IsOpen);
+            Assert.Equal(2, banner.Sink.Messages.Count);
+            Assert.Equal((initialText, DocumentHealthBannerLiveRegion.ActivityId), banner.Sink.Messages[1]);
+
+            wired.Window.WindowState = WindowState.Minimized;
+            Pump();
+            wired.ViewModel.SelectRussianLanguageCommand.Execute(null);
+            wired.ViewModel.DismissDocumentHealthBannerCommand.Execute(null);
+            wired.ViewModel.AnalyzeCurrentDocumentHealth();
+            Pump();
+
+            Assert.False(banner.Popup.IsOpen);
+            Assert.Equal(2, banner.Sink.Messages.Count);
+
+            wired.Window.WindowState = WindowState.Normal;
+            Pump();
+
+            var currentText = wired.ViewModel.DocumentHealthBannerText;
+            Assert.True(banner.Popup.IsOpen);
+            Assert.Equal(3, banner.Sink.Messages.Count);
+            Assert.Equal((currentText, DocumentHealthBannerLiveRegion.ActivityId), banner.Sink.Messages[2]);
+            banner.Owner.Synchronize();
+            Assert.Equal(3, banner.Sink.Messages.Count);
+        });
+    }
+
+    [Fact]
+    public async Task InitiallyMinimizedOwnerKeepsBannerClosedUntilRestore()
+    {
+        await WithSheetAsync(wired =>
+        {
+            wired.Window.WindowState = WindowState.Minimized;
+            Pump();
+
+            using var banner = BuildOwnedBanner(wired);
+
+            Assert.False(banner.Popup.IsOpen);
+            Assert.Empty(banner.Sink.Messages);
+
+            wired.Window.WindowState = WindowState.Normal;
+            Pump();
+
+            Assert.True(banner.Popup.IsOpen);
+            Assert.Equal(
+                [(wired.ViewModel.DocumentHealthBannerText, DocumentHealthBannerLiveRegion.ActivityId)],
+                banner.Sink.Messages);
+        });
+    }
+
+    [Fact]
+    public void OwnerDeactivationStillChangesOnlyNoticeTopmost()
+    {
+        var mainWindow = ReadRepositorySource(
+            "src", "MarkMello.Applicate.Desktop", "ApplicateMainWindow.cs");
+        var activationFollow = ExtractMethod(
+            mainWindow,
+            "private void InstallNoticePopupActivationFollow()");
+        var lifecycleOwner = ReadRepositorySource(
+            "src", "MarkMello.Applicate.Desktop", "Accessibility", "DocumentHealthBannerLiveRegion.cs");
+
+        Assert.Contains("popup.Topmost = active", activationFollow, StringComparison.Ordinal);
+        Assert.Contains("Deactivated +=", activationFollow, StringComparison.Ordinal);
+        Assert.DoesNotContain("IsOpen", activationFollow, StringComparison.Ordinal);
+        Assert.DoesNotContain("IsActive", lifecycleOwner, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DisposedBannerUnsubscribesOwnerAndViewModelAndClosesPopup()
+    {
+        await WithSheetAsync(wired =>
+        {
+            var banner = BuildOwnedBanner(wired);
+            Assert.True(banner.Popup.IsOpen);
+            Assert.Single(banner.Sink.Messages);
+
+            banner.Owner.Dispose();
+
+            Assert.False(banner.Popup.IsOpen);
+            wired.Window.WindowState = WindowState.Minimized;
+            wired.ViewModel.SelectRussianLanguageCommand.Execute(null);
+            wired.ViewModel.DismissDocumentHealthBannerCommand.Execute(null);
+            wired.ViewModel.AnalyzeCurrentDocumentHealth();
+            wired.Window.WindowState = WindowState.Normal;
+            Pump();
+
+            Assert.False(banner.Popup.IsOpen);
+            Assert.Single(banner.Sink.Messages);
+        });
+    }
+
+    [Fact]
+    public void ApplicateMainWindowPassesItsOwnerWindowToTheBannerLifecycleOwner()
+    {
+        var source = ReadRepositorySource(
+            "src", "MarkMello.Applicate.Desktop", "ApplicateMainWindow.cs");
+        var install = ExtractMethod(
+            source,
+            "private void InstallDocumentHealthBannerOverlay(MainWindowViewModel viewModel)");
+
+        Assert.Contains(
+            "_documentHealthBannerLiveRegion.AttachPopup(_healthBannerPopup, this);",
+            install,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task SheetUsesTheInjectedWindowSinkForEachTerminalStateWithoutManagedPeerDuplicate()
     {
         await WithSheetAsync(wired =>
@@ -892,7 +1018,7 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
                 // through the attached property the template just wrote.
                 var name = ControlAutomationPeer.CreatePeerForElement(box).GetName();
                 Assert.Contains(row.LineNumber.ToString(System.Globalization.CultureInfo.InvariantCulture), name, StringComparison.Ordinal);
-                Assert.Contains("Replace the delimiters", name, StringComparison.Ordinal);
+                Assert.Contains("Apply the source replacement shown", name, StringComparison.Ordinal);
             }
 
             // The before/after columns and the elided-body line carry their meaning inside
@@ -1132,6 +1258,24 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
         }
     }
 
+    private static OwnedBanner BuildOwnedBanner(WiredSheet wired)
+    {
+        var banner = new Border();
+        var popup = new Avalonia.Controls.Primitives.Popup
+        {
+            PlacementTarget = wired.Host,
+            Child = banner,
+        };
+        wired.Host.Children.Add(popup);
+        Pump();
+
+        var sink = new RecordingAnnouncementSink();
+        var owner = new DocumentHealthBannerLiveRegion(banner, wired.ViewModel, sink);
+        owner.AttachPopup(popup);
+        Pump();
+        return new OwnedBanner(owner, popup, sink);
+    }
+
     private static List<AutomationPropertyChangedEventArgs> CollectNameChanges(AutomationPeer peer)
     {
         var changes = new List<AutomationPropertyChangedEventArgs>();
@@ -1199,4 +1343,12 @@ public sealed class DocumentHealthReviewSheetKeyboardTests
         DocumentHealthReviewSheetView Sheet,
         Button Outside,
         Panel Host);
+
+    private sealed record OwnedBanner(
+        DocumentHealthBannerLiveRegion Owner,
+        Avalonia.Controls.Primitives.Popup Popup,
+        RecordingAnnouncementSink Sink) : IDisposable
+    {
+        public void Dispose() => Owner.Dispose();
+    }
 }

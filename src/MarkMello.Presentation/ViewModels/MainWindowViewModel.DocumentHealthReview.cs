@@ -9,10 +9,9 @@ using MarkMello.Domain.Diagnostics;
 namespace MarkMello.Presentation.ViewModels;
 
 /// <summary>
-/// The delimiter review sheet — the reviewed editing path the report-only banner
-/// deliberately does not have. The banner states that this document writes its display
-/// formulas as <c>\[ … \]</c>; this surface lists each such block, lets the reader
-/// exclude any of them, and replaces the delimiters of the ones that remain.
+/// The document-health review sheet. It lists every reportable repairable defect, lets
+/// the reader exclude any row, previews that defect's exact before/after source, and
+/// applies every included defect atomically.
 ///
 /// <para>THE ONE ACCESSOR. The pin, the comparison and the write are all
 /// <c>EditorSession.SourceText</c>, and that is the load-bearing rule of this file. The
@@ -219,7 +218,7 @@ public partial class MainWindowViewModel
         => DocumentHealthReviewState == DocumentHealthReviewState.Stale && EditorSession is not null;
 
     /// <summary>
-    /// Replace the delimiters of every included block, or refuse and say so.
+    /// Apply every included defect's complete minted repair set, or refuse and say so.
     ///
     /// <para>The ordinal comparison below is the SINGLE owner of admissibility: it is the
     /// only thing here that can refuse a write, and it compares the accessor the pin came
@@ -340,20 +339,18 @@ public partial class MainWindowViewModel
     private void BuildDocumentHealthReview(string sourceText)
     {
         var result = MarkdownMathHealthAnalyzer.Analyze(sourceText);
-        var lines = sourceText.Split('\n');
-
         _documentHealthReviewPin = result;
         DocumentHealthReviewRows.Clear();
         foreach (var defect in result.Defects)
         {
             // IsReportable is the banner's rule, reused rather than restated: the sheet
             // offers precisely the set the banner reports, so there is no second opinion
-            // about what is worth showing. Every member of that set carries two fixes.
+            // about what is worth showing.
             if (IsReportable(defect))
             {
                 DocumentHealthReviewRows.Add(new DocumentHealthReviewRow(
+                    result,
                     defect,
-                    lines,
                     _localization,
                     OnDocumentHealthReviewRowIncludedChanged));
             }

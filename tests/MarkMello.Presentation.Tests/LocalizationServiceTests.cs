@@ -66,13 +66,11 @@ public sealed class LocalizationServiceTests
             }
         }
 
-        // The delimiters are the most useful token in the sentence: a reader can
-        // pattern-match them against their own source without translating jargon,
-        // so they must survive translation untranslated.
         foreach (var dictionary in new[] { english, russian })
         {
-            Assert.Contains(@"\[", dictionary["DocumentHealthBannerNotice"], StringComparison.Ordinal);
-            Assert.Contains("$$", dictionary["DocumentHealthBannerNotice"], StringComparison.Ordinal);
+            Assert.DoesNotContain(@"\[", dictionary["DocumentHealthReviewTitle"], StringComparison.Ordinal);
+            Assert.DoesNotContain("delimiter", dictionary["DocumentHealthReviewLede"], StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("разделител", dictionary["DocumentHealthReviewLede"], StringComparison.OrdinalIgnoreCase);
         }
 
         // Count-free by construction: no "{0}" means no per-language plural
@@ -141,9 +139,10 @@ public sealed class LocalizationServiceTests
         foreach (var dictionary in new[] { english, russian })
         {
             Assert.DoesNotContain("{0}", dictionary["DocumentHealthReviewResidue"], StringComparison.Ordinal);
-            // The literal delimiters are the useful token and must survive translation.
-            Assert.Contains(@"\[", dictionary["DocumentHealthReviewTitle"], StringComparison.Ordinal);
         }
+
+        Assert.Contains("source", english["DocumentHealthReviewLede"], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("исход", russian["DocumentHealthReviewLede"], StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

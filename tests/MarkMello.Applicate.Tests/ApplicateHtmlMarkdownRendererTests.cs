@@ -33,6 +33,25 @@ public sealed class ApplicateHtmlMarkdownRendererTests
     }
 
     [Fact]
+    public async Task RenderTableCellHtmlPreservesBothInlineMathDelimiterForms()
+    {
+        var renderer = new ApplicateHtmlMarkdownRenderer();
+
+        var dollarHtml = await renderer.RenderTableCellHtmlAsync(
+            "$x$",
+            imageSourceResolver: null,
+            CancellationToken.None);
+        var latexHtml = await renderer.RenderTableCellHtmlAsync(
+            @"\(x\)",
+            imageSourceResolver: null,
+            CancellationToken.None);
+
+        const string expected = "<span class=\"math-inline\" data-tex=\"x\"></span>";
+        Assert.Equal(expected, dollarHtml);
+        Assert.Equal(expected, latexHtml);
+    }
+
+    [Fact]
     public async Task RenderKeepsKatexSupportedMathSyntaxUnnormalized()
     {
         var renderer = new ApplicateHtmlMarkdownRenderer();

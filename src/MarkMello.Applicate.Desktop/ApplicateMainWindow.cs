@@ -684,7 +684,7 @@ public sealed class ApplicateMainWindow : MainWindow
             Avalonia.Controls.Primitives.PopupPositioning.PopupGravity.Top,
             _documentHealthBannerLiveRegion.Owner);
         bodyPanel.Children.Add(_healthBannerPopup);
-        _documentHealthBannerLiveRegion.AttachPopup(_healthBannerPopup);
+        _documentHealthBannerLiveRegion.AttachPopup(_healthBannerPopup, this);
     }
 
     /// <summary>
